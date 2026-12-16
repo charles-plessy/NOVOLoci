@@ -1,0 +1,4 @@
+#!/bin/bash
+# Stand-in for ssh: runs the command here. Usage: ssh HOST COMMAND...
+shift
+exec "$@"

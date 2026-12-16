@@ -1,0 +1,4 @@
+#!/bin/bash
+# Stand-in for sacct: prints its arguments.
+echo "JobID|JobName|State"
+echo "stand-in sacct called with: $*"

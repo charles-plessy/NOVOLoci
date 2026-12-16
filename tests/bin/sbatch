@@ -1,0 +1,8 @@
+#!/bin/bash
+# Stand-in for sbatch: runs the script here and waits. Usage: sbatch --parsable --job-name=NAME SCRIPT
+name=job
+for a in "$@"; do case $a in --job-name=*) name=${a#--job-name=} ;; esac; done
+script=${*: -1}
+SLURM_JOB_ID=4242 SLURM_JOB_NAME=$name SLURM_CPUS_PER_TASK=2 bash "$script" > "${name}_4242.out" 2>&1
+echo "$?" > "${name}_4242.status"
+echo 4242
