@@ -3068,6 +3068,8 @@ if ($db_only ne "")
 	print "\nDatabase only: the read databases are in ".$output_path.", stopping before the assembly\n";
 	print OUTPUT4 "\nDatabase only: the read databases are in ".$output_path.", stopping before the assembly\n";
 	close OUTPUT4;
+	$chnl->end;
+	MCE::Child->waitall;
 	exit 0;
 }
 print "\nPrepare seeds...";
