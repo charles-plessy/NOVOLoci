@@ -55,6 +55,7 @@ my $find_haps_in_seed = "";
 my $keep_read_ids = "";
 my $config = "";
 my $merge_only = "";
+my $db_only = "";
 my $project = "";
 my $batch_file = "";
 my $assembly_length_max = "";
@@ -321,6 +322,7 @@ undef %track_tandem_pos;
 GetOptions (
             "c=s" => \$config,
             "merge-only=s" => \$merge_only,
+            "db-only" => \$db_only,
             ) or die "Incorrect usage!\n";
 
 open(CONFIG, $config) or die "Error:Can't open the configuration file, please check the manual!\n\nUsage: perl NOVOLoci0.9.pl -c config.txt\n";
@@ -714,6 +716,11 @@ if ($input_reads_DB_folder_NP ne "")
 	}
 }
 
+#Database only: build the read databases, write their statistics and stop (see below)---------------------------------
+if ($db_only ne "" && $NP_reads eq "" && $PB_reads eq "")
+{
+	die "\n--db-only needs 'Nanopore reads' or 'PacBio reads' in the config file: there is no read database to build\n";
+}
 my $final_assembly_file = $output_path."assembly_raw_".$project.".fasta";
 my $final_assembly_file_check = "";
 my %contigs_lengths_save;
@@ -3112,6 +3119,17 @@ $| = 1;
 select(STDOUT); # default
 $| = 1;
 
+#Database only: the read databases and their statistics are written; stop before the seeds. Give this output folder
+#as 'Local DB and NP reads' (or PB) of later runs, which then skip the database step--------------------------------
+if ($db_only ne "")
+{
+	print "\nDatabase only: the read databases are in ".$output_path.", stopping before the assembly\n";
+	print OUTPUT4 "\nDatabase only: the read databases are in ".$output_path.", stopping before the assembly\n";
+	close OUTPUT4;
+	$chnl->end;
+	MCE::Child->waitall;
+	exit 0;
+}
 print "\nPrepare seeds...";
 print OUTPUT4 "\nPrepare seeds...";
 
@@ -3306,6 +3324,9 @@ if ($assembly_length_max eq "WG")
 		close INPUT19;
 		open(OUTPUT19, ">>".$output_file19) or die "Can't open file $output_file19, $!\n";
 	}
+	#Write each assembled read id to disk at once: a run that is stopped or killed can then be resumed in the same
+	#output folder, which skips the reads listed in this file as seeds
+	OUTPUT19->autoflush(1);
 	unless (-e $output_file20)
 	{	
 		open(OUTPUT20, ">".$output_file20) or die "Can't open file $output_file20, $!\n";
