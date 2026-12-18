@@ -1874,6 +1874,17 @@ FILE_LONG:  while (my $line = <$FILE_LONG>)
                             print OUTPUT_LONG_NP1 $line;
                             close OUTPUT_LONG_NP1;
                         }
+                        #Database only: also write the reverse complement of the read, which the assembly would
+                        #otherwise write into the database, so that the database can be read-only (a SquashFS image)
+                        my $output_file_NP1_rev = substr($output_file_NP1, 0, -6)."_rev.fasta";
+                        if ($db_only ne "" && !(-e $output_file_NP1_rev))
+                        {
+                            my $rev_tmp = reverse($line);
+                            $rev_tmp =~ tr/ACTG/TGAC/;
+                            open(OUTPUT_LONG_NP1, ">" .$output_file_NP1_rev) or die "\nCan't open file $output_file_NP1_rev, $!\n";
+                            print OUTPUT_LONG_NP1 $rev_tmp;
+                            close OUTPUT_LONG_NP1;
+                        }
                         print OUTPUT_DB_NP1 ">".$id_tmpi."\n";
                         print OUTPUT_DB_NP1 $line."\n";
 						$removed_check = "";
@@ -2703,6 +2714,17 @@ FILE_LONG_PB:while (my $line = <$FILE_LONG>)
                             print OUTPUT_LONG_PB1 $line;
                             close OUTPUT_LONG_PB1;
                         }
+                        #Database only: also write the reverse complement of the read, which the assembly would
+                        #otherwise write into the database, so that the database can be read-only (a SquashFS image)
+                        my $output_file_PB1_rev = substr($output_file_PB1, 0, -6)."_rev.fasta";
+                        if ($db_only ne "" && !(-e $output_file_PB1_rev))
+                        {
+                            my $rev_tmp = reverse($line);
+                            $rev_tmp =~ tr/ACTG/TGAC/;
+                            open(OUTPUT_LONG_PB1, ">" .$output_file_PB1_rev) or die "\nCan't open file $output_file_PB1_rev, $!\n";
+                            print OUTPUT_LONG_PB1 $rev_tmp;
+                            close OUTPUT_LONG_PB1;
+                        }
                         print OUTPUT_DB_PB1 ">".$id_tmpi."\n";
                         print OUTPUT_DB_PB1 $line."\n";
 						$removed_check = "";
@@ -3128,6 +3150,11 @@ if ($db_only ne "")
 	close OUTPUT4;
 	$chnl->end;
 	MCE::Child->waitall;
+	#Intermediate files of the database step (uncompressed reads, input of makeblastdb), which an assembly deletes at its start
+	foreach my $del_file_tmp (keys %delete_input_files)
+	{
+		unlink $del_file_tmp;
+	}
 	exit 0;
 }
 print "\nPrepare seeds...";
@@ -6183,6 +6210,11 @@ DOUBLE_MATCH_PB1:
 
                     if (exists($printed_reads_PB{$id_tmp2.$reverse_check}))
                     {
+                    }
+                    elsif (exists($reverse_list{$id_tmp2}) && $double_match_tmp eq "" && -s $output_file1)
+                    {
+                        #written by --db-only: the database may be read-only
+                        $printed_reads_PB{$id_tmp2.$reverse_check} = undef;
                     }
                     elsif (exists($reverse_list{$id_tmp2}) && $double_match_tmp eq "")
                     {                      
@@ -15715,6 +15747,11 @@ DOUBLE_MATCH1:
 
                     if (exists($printed_reads_NP{$id_tmp2.$reverse_check}))
                     {
+                    }
+                    elsif (exists($reverse_list{$id_tmp2}) && $double_match_tmp eq "" && -s $output_file1)
+                    {
+                        #written by --db-only: the database may be read-only
+                        $printed_reads_NP{$id_tmp2.$reverse_check} = undef;
                     }
                     elsif (exists($reverse_list{$id_tmp2}) && $double_match_tmp eq "")
                     {                      
