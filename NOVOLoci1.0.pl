@@ -3330,6 +3330,119 @@ my $keep_track_of_reads_number = '0';
 my $output_file20 = "";
 my $contig_number = '1';
 
+#Checkpoint of a whole-genome run-------------------------------------------------------------------------------------------------------
+#A run that is stopped or killed can be resumed in the same output folder. Assembled_read_ids_<project>.txt is not enough
+#for that: it also lists the reads of the contig in progress (which is lost, so that no read would seed its region again)
+#and the rejected seeds that are kept for the end, and it does not tell the reads used in contigs from those that only
+#matched them (needed to see that a contig enters a region that is already assembled). At each new seed, when no contig is
+#in progress, checkpoint_<project>.txt is written if a contig was finished since the last time, after 30 minutes, or if a
+#stop is requested; a resumed run starts from it, and forgets what came after it.
+my $checkpoint_file = $output_path."checkpoint_".$project.".txt";
+my $checkpoint_time = '0';
+my $checkpoint_raw_size = '-1';
+
+sub write_checkpoint
+{
+	my $raw_size = (-s $final_assembly_file) || 0;
+	if ($stop_requests < 1 && $raw_size eq $checkpoint_raw_size && time-$checkpoint_time < 1800)
+	{
+		return;
+	}
+	my $checkpoint_tmp = $checkpoint_file.".tmp";
+	open(my $fh_checkpoint, ">".$checkpoint_tmp) or die "Can't open file $checkpoint_tmp, $!\n";
+	print $fh_checkpoint "raw_assembly_size\t".$raw_size."\n";
+	print $fh_checkpoint "align_assemblies_size\t".((-s $output_file20) || 0)."\n";
+	print $fh_checkpoint "reads_checked\t".$keep_track_of_reads_number."\n";
+	print $fh_checkpoint "all_reads_checked\t".$WG_all_reads_checked."\n";
+	print $fh_checkpoint "contig_number\t".$contig_number."\n";
+	foreach my $id_tmp (keys %split_contigs_ends)
+	{
+		print $fh_checkpoint "split_end\t".$id_tmp."\t".$split_contigs_ends{$id_tmp}."\n";
+	}
+	foreach my $id_tmp (keys %reads_as_seeds)
+	{
+		print $fh_checkpoint "assembled\t".$id_tmp."\n";
+	}
+	foreach my $id_tmp (keys %reads_as_seeds2)
+	{
+		print $fh_checkpoint "used\t".$id_tmp."\n";
+	}
+	foreach my $id_tmp (keys %WG_rejected_reads)
+	{
+		print $fh_checkpoint "rejected\t".$id_tmp."\n";
+	}
+	print $fh_checkpoint "end\n";
+	$fh_checkpoint->flush;
+	$fh_checkpoint->sync;
+	close $fh_checkpoint or die "Can't write file $checkpoint_tmp, $!\n";
+	rename $checkpoint_tmp, $checkpoint_file or die "Can't write file $checkpoint_file, $!\n";
+	$checkpoint_raw_size = $raw_size;
+	$checkpoint_time = time;
+}
+
+sub read_checkpoint
+{
+	my %file_size = ($final_assembly_file => '0', $output_file20 => '0');
+	my $last_line = "";
+	open(my $fh_checkpoint, $checkpoint_file) or die "Can't open file $checkpoint_file, $!\n";
+	while (my $line_tmp = <$fh_checkpoint>)
+	{
+		chomp($line_tmp);
+		my ($type_tmp, $value_tmp, $sequence_tmp) = split /\t/, $line_tmp;
+		if ($type_tmp eq "assembled") {$reads_as_seeds{$value_tmp} = undef;}
+		elsif ($type_tmp eq "used") {$reads_as_seeds2{$value_tmp} = undef;}
+		elsif ($type_tmp eq "rejected") {$WG_rejected_reads{$value_tmp} = undef;}
+		elsif ($type_tmp eq "split_end") {$split_contigs_ends{$value_tmp} = $sequence_tmp;}
+		elsif ($type_tmp eq "raw_assembly_size") {$file_size{$final_assembly_file} = $value_tmp;}
+		elsif ($type_tmp eq "align_assemblies_size") {$file_size{$output_file20} = $value_tmp;}
+		elsif ($type_tmp eq "reads_checked") {$keep_track_of_reads_number = $value_tmp;}
+		elsif ($type_tmp eq "all_reads_checked" && defined($value_tmp)) {$WG_all_reads_checked = $value_tmp;}
+		elsif ($type_tmp eq "contig_number") {$contig_number = $value_tmp;}
+		$last_line = $line_tmp;
+	}
+	close $fh_checkpoint;
+	if ($last_line ne "end")
+	{
+		die "\nThe checkpoint ".$checkpoint_file." is not complete\n";
+	}
+	#Contigs written after the checkpoint: their reads are not in its lists, they are assembled again
+	foreach my $file_tmp (sort keys %file_size)
+	{
+		my $size_tmp = (-s $file_tmp) || 0;
+		if ($size_tmp < $file_size{$file_tmp})
+		{
+			die "\n".$file_tmp." is shorter than at the checkpoint ".$checkpoint_file.": the run cannot be resumed\n";
+		}
+		if ($size_tmp > $file_size{$file_tmp})
+		{
+			truncate $file_tmp, $file_size{$file_tmp} or die "Can't truncate file $file_tmp, $!\n";
+		}
+	}
+	if (-s $final_assembly_file)
+	{
+		my $id_tmp = "";
+		open(my $fh_raw, $final_assembly_file) or die "Can't open file $final_assembly_file, $!\n";
+		while (my $line_tmp = <$fh_raw>)
+		{
+			chomp($line_tmp);
+			if ($line_tmp =~ m/^>(\S+)/)
+			{
+				$id_tmp = $1;
+				$contigs_lengths_save{$id_tmp} = '0';
+			}
+			elsif ($id_tmp ne "")
+			{
+				$contigs_lengths_save{$id_tmp} += length($line_tmp);
+			}
+		}
+		close $fh_raw;
+	}
+	my $message_tmp = "\nResumed from ".$checkpoint_file.": ".(keys %contigs_lengths_save)." contigs, ".(keys %reads_as_seeds)
+		." assembled reads, ".(keys %WG_rejected_reads)." rejected seeds kept for the end\n";
+	print $message_tmp;
+	print OUTPUT4 $message_tmp;
+}
+
 if ($assembly_length_max eq "WG")
 {
 	my $output_file19  = $output_path."Assembled_read_ids_".$project.".txt";
@@ -3341,18 +3454,25 @@ if ($assembly_length_max eq "WG")
 	}
 	else
 	{
-		open(INPUT19, $output_file19) or die "Can't open assembled reads file, $!\n";
-		while (my $line_tmp = <INPUT19>)
+		if (-s $checkpoint_file)
 		{
-			chomp($line_tmp);
-			$reads_as_seeds{$line_tmp} = undef;
-			$reads_as_seeds2{$line_tmp} = undef;
+			read_checkpoint();
 		}
-		close INPUT19;
+		else
+		{
+			open(INPUT19, $output_file19) or die "Can't open assembled reads file, $!\n";
+			while (my $line_tmp = <INPUT19>)
+			{
+				chomp($line_tmp);
+				$reads_as_seeds{$line_tmp} = undef;
+				$reads_as_seeds2{$line_tmp} = undef;
+			}
+			close INPUT19;
+		}
 		open(OUTPUT19, ">>".$output_file19) or die "Can't open file $output_file19, $!\n";
 	}
-	#Write each assembled read id to disk at once: a run that is stopped or killed can then be resumed in the same
-	#output folder, which skips the reads listed in this file as seeds
+	#Write each assembled read id to disk at once: without a checkpoint (see write_checkpoint), a run that is resumed
+	#in the same output folder skips the reads listed in this file as seeds
 	OUTPUT19->autoflush(1);
 	unless (-e $output_file20)
 	{	
@@ -3490,6 +3610,10 @@ undef %ret_data2_WG;
 
 NEXT_SEED:
 
+if ($assembly_length_max eq "WG")
+{
+	write_checkpoint();
+}
 if ($stop_requests > 0 && $assembly_length_max eq "WG")
 {
 	stop_requested("no new seed is started");
