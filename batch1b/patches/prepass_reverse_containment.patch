@@ -1,0 +1,29 @@
+--- a/NOVOLoci1.0.pl
++++ b/NOVOLoci1.0.pl
+@@ -29568,6 +29568,17 @@
+ #   case 4: REV  revcomp B -- A 5' -> revcomp(B after ovl) + A    name B_m_A
+ # returns ($merged_seq, $order) where order 1 => A_m_B, 2 => B_m_A
+ sub pp_chain_cov {
++	# Chain the hits of each strand apart and return the better chain: a contig that was assembled from
++	# the other strand of its container is contained too. Reverse-strand hits get negated subject
++	# coordinates, so that they increase along the query and the rules of the chain apply unchanged.
++	my ($hsps_ref) = @_;
++	my @fwd = grep { $_->{se} > $_->{ss} } @{ $hsps_ref };
++	my @rev = map { +{ %{ $_ }, ss => -$_->{ss}, se => -$_->{se} } } grep { $_->{se} < $_->{ss} } @{ $hsps_ref };
++	my @best_fwd = pp_chain_cov_strand(\@fwd);
++	my @best_rev = pp_chain_cov_strand(\@rev);
++	return $best_rev[0] > $best_fwd[0] ? @best_rev : @best_fwd;
++}
++sub pp_chain_cov_strand {
+ 	# Chain the HSPs of one (query,subject) pair into a single colinear alignment and
+ 	# return (covered_bp_on_query, lo, hi). A contig that is genuinely contained in another
+ 	# is routinely split by BLAST into several HSPs, because the assembler leaves patches of
+@@ -29585,7 +29596,7 @@
+ 	                          #   the overlap accumulate; the trim point BLAST picks is arbitrary)
+ 	my $off_tol   = 20000;    # allowed drift of the (subject - query) offset along the chain
+ 	my $max_hsps  = 3000;     # cap the O(n^2) pass on very repetitive pairs
+-	my @h = grep { $_->{se} > $_->{ss} } @{ $hsps_ref };   # forward strand only
++	my @h = @{ $hsps_ref };   # one strand at a time (see pp_chain_cov)
+ 	return (0,0,0) unless @h;
+ 	if (@h > $max_hsps)
+ 	{

@@ -1,9 +1,18 @@
 # shellcheck shell=bash disable=SC2034
-# Stand-in for scripts/wp1/config.sh of the assembly repository, for tests/run_batch1_test.sh:
-# the same interface (CLUSTER, log, start_scratch, finish_scratch), with the scratch root taken
-# from TEST_SCRATCH_ROOT.
+# Stand-in for scripts/wp1/config.sh of the assembly repository, for tests/run_batch1_test.sh and
+# tests/run_batch1b_test.sh: the same interface (CLUSTER, log, start_scratch, finish_scratch; for
+# batch 1b also SCRATCH_FS, NOVOLOCI_SIF, NOVOLOCI_FORK, NOVOLOCI_MERGE_ONLY_COMMIT,
+# load_singularity, check_images, run), with the scratch root taken from TEST_SCRATCH_ROOT and the
+# programs taken from the PATH instead of containers.
 CLUSTER=deigo
 SCRATCH_ROOT=${TEST_SCRATCH_ROOT:?Set TEST_SCRATCH_ROOT}
+SCRATCH_FS=$SCRATCH_ROOT
+NOVOLOCI_SIF=${TEST_NOVOLOCI_SIF:-}
+NOVOLOCI_FORK=${NOVOLOCI_FORK:-}
+NOVOLOCI_MERGE_ONLY_COMMIT=${NOVOLOCI_MERGE_ONLY_COMMIT:-2ea2ebb8292ea0c9e2b457ff011a1aca129e8897}
+load_singularity() { command -v singularity > /dev/null; }
+check_images() { :; }
+run() { shift; "$@"; }  # run TOOL COMMAND...: here, COMMAND from the PATH
 log() { echo "[$(date '+%F %T')] $*"; }
 start_scratch() {
   mkdir -p "$SCRATCH_ROOT"

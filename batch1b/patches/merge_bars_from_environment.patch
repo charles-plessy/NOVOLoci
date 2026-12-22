@@ -1,0 +1,67 @@
+--- a/NOVOLoci1.0.pl
++++ b/NOVOLoci1.0.pl
+@@ -29065,10 +29065,15 @@
+ #   Iterates (re-BLASTing the shrinking set) until nothing changes,
+ #   then rebuilds the DB so the existing windowed passes see the result.
+ # =====================================================================
++# Experiment only: the bars of the merging step from the environment (defaults: the values of NOVOLoci 1.0)
++my $merge_bar_env = (defined $ENV{NOVOLOCI_MERGE_BAR} && $ENV{NOVOLOCI_MERGE_BAR} =~ /^[0-9.]+$/) ? $ENV{NOVOLOCI_MERGE_BAR} : 0.006;   # % of differences
++my $merge_pid_env = (defined $ENV{NOVOLOCI_MERGE_PID} && $ENV{NOVOLOCI_MERGE_PID} =~ /^[0-9.]+$/) ? $ENV{NOVOLOCI_MERGE_PID} : 99.9;    # % identity asked of BLAST in the windowed passes
++print "\n[merge bars] differences below ".$merge_bar_env." %, BLAST identity ".$merge_pid_env." %\n";
++print OUTPUT4 "\n[merge bars] differences below ".$merge_bar_env." %, BLAST identity ".$merge_pid_env." %\n";
+ my $pp_enable          = 1;       # set 0 to disable the pre-pass entirely
+ my $pp_tip             = 5000;    # how close to a contig tip an overlap must reach
+ my $pp_min_overlap     = 5000;    # min overlap length to consider a merge
+-my $pp_merge_max_mm    = 0.006;   # max mismatch-rate (%) for a merge (mirrors main bar)
++my $pp_merge_max_mm    = $merge_bar_env;   # max mismatch-rate (%) for a merge (mirrors main bar)
+ my $pp_contain_cov     = 0.90;    # min fraction of a contig spanned by a colinear CHAIN of HSPs to call it contained
+ my $pp_contain_min_pid = 99.5;    # min raw-BLAST identity (%) for the %pp_cov / %pp_maxhsp tables, which feed
+                                   #   the dovetail redundancy guard below. NOT used for containment coverage any
+@@ -29080,7 +29085,7 @@
+                                   #   covered by its partner (redundant / structural variant, not a clean
+                                   #   extension) -- avoids duplicating sequence into the merged contig
+ my $pp_min_pid_any     = 98.0;    # ignore HSPs below this identity (%)
+-my $pp_verify_max_diff = 0.006;   # max % of real (non-N, non-gap) differences allowed before a
++my $pp_verify_max_diff = $merge_bar_env;   # max % of real (non-N, non-gap) differences allowed before a
+                                   #   contained contig is actually dropped
+ my $pp_max_rounds      = 20;
+ 
+@@ -30192,7 +30197,7 @@
+                         my $N_adjust_subject = ($N_count/length($subject_seq_tmp))*100;
+                         my $N_count2 = $query_seq_tmp =~ tr/N/N/;
+                         my $N_adjust_query = ($N_count2/length($query_seq_tmp))*100;
+-                        my $accuracy_tmp2 = 99.9-$N_adjust_subject-$N_adjust_query;
++                        my $accuracy_tmp2 = $merge_pid_env-$N_adjust_subject-$N_adjust_query;
+     
+                         open(INPUT_QUERY3, ">" .$query_file3) or die "\nCan't open file $query_file3, $!\n";
+                         INPUT_QUERY3->autoflush(1);
+@@ -30307,9 +30312,9 @@
+                             {
+                                 my $mismatch_rate = ($mismatches/$alignment_length2)*100;
+ 								my $N_adjust3 = $N_adjust_subject+$N_adjust_query;
+-                                if ($mismatch_rate-$N_adjust3 < 0.006 && $alignment_length2 >= 300)
++                                if ($mismatch_rate-$N_adjust3 < $merge_bar_env && $alignment_length2 >= 300)
+                                 {
+-                                    if ($query_start_tmp2 < 20 && $read_pos_end_tmp-($skip_length+$length_seq) < 100 && $query_end_tmp2 > $length_query_seq_tmp-100 && $first_start eq "no" && real_diff_ok($line_tmp2[12], $line_tmp2[13], $id_tmp, $subject_id, 0.006) eq "yes")
++                                    if ($query_start_tmp2 < 20 && $read_pos_end_tmp-($skip_length+$length_seq) < 100 && $query_end_tmp2 > $length_query_seq_tmp-100 && $first_start eq "no" && real_diff_ok($line_tmp2[12], $line_tmp2[13], $id_tmp, $subject_id, $merge_bar_env) eq "yes")
+                                     {
+                                         print OUTPUT4 $id_tmp." ".$lengths{$id_tmp}." DELETE1\n";
+                                         delete $lengths{$id_tmp};
+@@ -30317,7 +30322,7 @@
+                                         undef %aligned;
+                                         next NEXT_CONTIG2;
+                                     }
+-                                    elsif ($subject_start_tmp2 < 20 && $subject_end_tmp2 > $lengths{$subject_id}-100 && real_diff_ok($line_tmp2[12], $line_tmp2[13], $id_tmp, $subject_id, 0.006) eq "yes")
++                                    elsif ($subject_start_tmp2 < 20 && $subject_end_tmp2 > $lengths{$subject_id}-100 && real_diff_ok($line_tmp2[12], $line_tmp2[13], $id_tmp, $subject_id, $merge_bar_env) eq "yes")
+                                     {
+                                         print OUTPUT4 $subject_id." ".$lengths{$subject_id}." DELETE2\n";
+                                         delete $lengths{$subject_id};
+@@ -30325,7 +30330,7 @@
+                                         undef %aligned;
+                                         next NEXT_CONTIG2;
+                                     }
+-                                    elsif ($query_start_tmp2 < 20 && $query_end_tmp2 > $lengths{$id_tmp}-100 && real_diff_ok($line_tmp2[12], $line_tmp2[13], $id_tmp, $subject_id, 0.006) eq "yes")
++                                    elsif ($query_start_tmp2 < 20 && $query_end_tmp2 > $lengths{$id_tmp}-100 && real_diff_ok($line_tmp2[12], $line_tmp2[13], $id_tmp, $subject_id, $merge_bar_env) eq "yes")
+                                     {
+                                         print OUTPUT4 $id_tmp." ".$lengths{$id_tmp}." DELETE3\n";
+                                         delete $lengths{$id_tmp};

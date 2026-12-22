@@ -1,0 +1,13 @@
+--- a/NOVOLoci1.0.pl	2026-12-17 06:41:13.001449025 +0000
++++ b/NOVOLoci1.0.pl	2026-12-17 06:41:13.036098169 +0000
+@@ -30516,7 +30516,9 @@
+ 
+                                 if ($first_start_tmp eq "no")
+                                 {
+-                                    $query_seq = substr $contigs_tmp2, 0, $read_pos_end_tmp;
++                                    my $cut_tmp = $read_pos_start_tmp-$skip_length-1;
++                                    if ($cut_tmp < 0) { $cut_tmp = 0; }
++                                    $query_seq = substr $contigs_tmp2, 0, $cut_tmp;
+                                 }
+                                 else
+                                 {

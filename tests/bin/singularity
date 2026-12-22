@@ -1,0 +1,14 @@
+#!/bin/bash
+# Stand-in for singularity: runs the command here, with the programs of the PATH.
+# Usage: singularity exec [--bind PATHS] IMAGE COMMAND...
+if [ "${1:-}" != exec ]; then echo "stand-in singularity: exec only" >&2; exit 1; fi
+shift
+while [ $# -gt 0 ]; do
+  case $1 in
+    --bind) shift 2 ;;
+    --*) shift ;;
+    *) break ;;
+  esac
+done
+shift  # the image
+exec "$@"
