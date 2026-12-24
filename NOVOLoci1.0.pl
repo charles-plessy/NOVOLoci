@@ -15072,6 +15072,7 @@ NP_READS:
             {     
                 my $first_length_back = $first_length_back_base;
 				my $first_length_back_extra = '0';
+				my $extra_length_reduced = ""; #set once $first_length_back_extra was lowered for want of good matches
 				my $flexible_seed = "";
 				my %reads_as_seeds_tmp;
 				undef %reads_as_seeds_tmp;
@@ -15526,7 +15527,7 @@ DB_RESULTS_NP1:
 					$flexible_seed = "yes";
                     goto SKIP_CONFIRMED_NP;
                 }
-				if ($total_matches > 600 && $total_matches > $sequencing_depth_NP*4 && $first_length_back_extra < 10000 && $new_contig_check eq "" && length($read) > $first_length_back_extra+3500+$first_length_back)
+				if ($total_matches > 600 && $total_matches > $sequencing_depth_NP*4 && $first_length_back_extra < 10000 && $extra_length_reduced eq "" && $new_contig_check eq "" && length($read) > $first_length_back_extra+3500+$first_length_back)
 				{
 					$first_length_back_extra += 1500;
 					if ($total_matches > 5000)
@@ -17888,6 +17889,9 @@ AVERAGE_LENGTH_NP:
 					#the retry gate, so the two would trade the same value indefinitely. The existing deletes only fire
 					#on a negative extra or on exactly 0, and this loop stops at 33, so neither of them catches it.
 					delete $track_tandem_pos{$seed_id};
+					#without this, the retry gate above adds 1500 as soon as the value is under 10000 again, and in a repeat with
+					#many matches and few good ones the two rules undo each other forever (9360, 10860, 9860, 11360, 10360, 9360...)
+					$extra_length_reduced = "yes";
 					print {$filehandle{$seed_id2}} $first_length_back_extra." LESS_EXTRA_LENGTH_BACK\n";
                     goto SKIP_CONFIRMED_NP;
 				}
