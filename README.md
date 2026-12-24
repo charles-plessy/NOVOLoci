@@ -231,10 +231,10 @@ a contig made of a stretch of each haplotype; a contig of other sequence); per-s
 steps add known stretches of a contig, on both strands, with a step whose extension has one
 changed base, a step whose extension is not in the contig, and a step that starts 1,500 bases
 before the end of the one before; tables of places. minimap2 itself runs. Run on 2026-12-24 with
-bash 5.2, GNU tar 1.35, minimap2 2.31, and Python 3.13 then Python 3.6.15: each time 7 of 7 checks
-of `paf_table.py` and 43 of 43 checks of the archive passed (every alignment, gap, 10-kb stretch
-and identical run as made; every step with its place, strand and kind of match; the windows hold
-the expected steps). Also
+GNU tar 1.35 and minimap2 2.31, with bash 5.2 and Python 3.13, with bash 5.2 and Python 3.6.15, and
+with bash 4.4.18 and Python 3.6.15: each time 7 of 7 checks of `paf_table.py` and 43 of 43 checks
+of the archive passed (every alignment, gap, 10-kb stretch and identical run as made; every step
+with its place, strand and kind of match; the windows hold the expected steps). Also
 checked there: `MAX_SELF` and `MAX_CG` reached are named in `MISSING.txt`; part C alone; with a
 stand-in for a minimap2 that does not end (`tests/bin_slow/`) and limits of 2 s, both commands
 were stopped and named, no process was left and the job ended with status 0; with
@@ -242,7 +242,7 @@ were stopped and named, no process was left and the job ended with status 0; wit
 deleted each time; a second run with the same name, malformed `PARTS`, a limit that is no number,
 a release with another MD5 sum, a Git LFS pointer in place of the release, a table without its
 columns and a missing `V2` were refused before any job. The same run with the scratch functions
-of the real `config.sh` gave the same checks. `shellcheck` reports nothing; the Python scripts
+of the real `config.sh` gave the same checks (bash 5.2 and bash 4.4.18). `shellcheck` reports nothing; the Python scripts
 need Python 3.5 or later (`vermin`). Speeds measured on two cores with Python 3.6.15: the
 self-alignment and its tables for a made-up genome of two 4-Mb haplotypes 4 % apart, with repeats,
 took 9 s (peak memory of minimap2 0.8 GB); `log_steps.py` read 1.5 million lines per second of a

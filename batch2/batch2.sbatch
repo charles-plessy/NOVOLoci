@@ -105,7 +105,10 @@ limited() { # limited SECONDS COMMAND...: run COMMAND (a shell function too). It
   left=$((DEADLINE - $(date +%s)))
   if [ "$left" -le 0 ]; then return 125; fi
   if [ "$left" -lt "$seconds" ]; then seconds=$left; fi
-  "$@" &
+  (
+    trap - EXIT  # the scratch directory is handled by the job itself, not by this background shell
+    "$@"
+  ) &
   pid=$!
   limited_calls=$((limited_calls + 1))
   flag=$WORK/limit.$BASHPID.$limited_calls.$pid  # written by the watchdog when it ends the command
