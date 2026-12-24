@@ -22,7 +22,8 @@ Later updates: `git -C NOVOLoci_ama15-diagnosis pull`.
   `finish_scratch` of `scripts/wp1/config.sh` in the assembly repository).
 - No `find`, `du` or `ls -R`: only `ls -l` of named directories, at most three levels below `WP2/`
   and two below `WP3/`.
-- No FASTA, BAM or MAF file is copied: only tables, logs and extracts of logs.
+- No FASTA, BAM or MAF file is copied: only tables, logs, extracts of logs and, in batch 2,
+  alignments as PAF.
 - What is expected and absent is written to `MISSING.txt`, and the job goes on.
 
 ## Batch 1: listings, Slurm records, contig tables, log extracts
@@ -121,6 +122,71 @@ A bar that fails or reaches its limit is named in `MISSING.txt`; its logs are ke
 goes on. To send back: `<V2>/diagnosis/batch1b.tar.gz` (no FASTA file). The job log is
 `~/AMA15_DIAG_batch1b_<job ID>.out`.
 
+## Batch 2: raw contigs on the release, the release against itself, steps of the per-seed logs
+
+On a Deigo login node, on one line (`V2` and `REPO` as in batch 1; `RELEASE`: the FASTA file of
+the released assembly, both haplotypes):
+
+```
+V2=/path/to/AMA-15_v2 REPO=/path/to/assembly-repository-clone RELEASE=/path/to/released_diploid.fasta bash NOVOLoci_ama15-diagnosis/batch2/submit.sh
+```
+
+A second argument names the results directory (default `batch2`). Optional variables:
+`RELEASE_MD5` (a list of MD5 sums with a line for the file name of `RELEASE`: the request is
+refused if the sum differs); `ARTEFACTS` and `REGIONS` (tables of places in raw contigs, read in
+place: columns `id`, `run`, `contig`, `contig_position`, and `region`, `novoloci_run`,
+`raw_contig`, `raw_start`, `raw_end`, `places`, `type`); `PARTS` (default `A B C`); the limits
+named below.
+
+| Part | Where | What it does | Time |
+|---|---|---|---|
+| `submit.sh` | login node | checks every input, the columns of the tables, and the MD5 sum of `RELEASE` if `RELEASE_MD5` is given; submits the job | seconds |
+| `batch2.sbatch` | one job: `compute`, 40 cores, 160 GB, limit 4 h | parts A, B and C | see "Tests" for the speeds measured; each command has a time limit |
+
+The job writes:
+
+- **A.** `placements/<snapshot>.*`: the contigs of each raw contig file of
+  `WP2/raw_snapshots/*/run/` aligned to `RELEASE` (minimap2 `-cx asm5 --eqx --secondary=no`), as
+  tables (`paf_table.py`, positions from 0, half-open): `alignments.tsv.gz`, one line per
+  alignment with its aligned columns by class (same base, different bases, N in both, N in one)
+  and the bases that only one of the two has; `gaps.tsv.gz`, every run of 50 bases or more that
+  only the contig or only the release has, with its place in both; `bins.tsv.gz`, the same
+  classes for each 10 kb of the release. `alignments_cg/<snapshot>.paf.gz`: the alignments
+  themselves, with `cg` tags; in the archive only if they are under `MAX_CG` bytes together
+  (default 20,000,000), and always in the results directory.
+- **B.** `self/self.*`: `RELEASE` aligned to itself, every chain but the diagonal (minimap2
+  `-cx asm20 -X --eqx -m 400 -s 800`), alignments of 1,000 columns or more: the same tables, and
+  `identical_runs.tsv.gz`, the runs of 1,000 or more columns without any difference. A pair of
+  different sequences is there once, with the sequence whose name sorts first as query; two
+  places of one sequence can be there twice. An alignment of a sequence to itself can follow its
+  diagonal for a while (in tandem repeats): these columns are counted in `diagonal_columns` and
+  are no identical run. The reading stops after `MAX_SELF` alignments (default 2,000,000).
+  `self/self.paf.gz` (with `cg` tags) stays in the results directory and is never in the archive.
+- **C.** `logs/<run>/`, for each run directory of `WP2/` that has a `log_extended.tar.gz`
+  (`log_steps.py`; the archive is read as a stream): `logs.tsv`; `steps.tsv.gz`, one line per
+  extension step of each per-seed log (a step starts at a line `<length> READ_LENGTH`): its first
+  line and number of lines, the length assembled so far, the extension that the step adds
+  (`<sequence> EXT0`) and where that extension lies in the raw contigs of the run (start, end,
+  strand, whether the whole extension or only a 200-base probe of it is there, and its distance
+  to the end of the step before), then values, sums and counts of the lines of the step by the
+  tag that ends them (lists at the top of `log_steps.py`); `step_tags.tsv.gz`, the count of every
+  other tag of each step. With `ARTEFACTS` or `REGIONS`: `logs/windows.tsv` (`windows.py`: one
+  window for each place of `ARTEFACTS` that reads as a contig with a position, and for the
+  `REGION_TOP` regions with the most places of each type, default 10) and
+  `logs/<run>/windows/<window>.<seed>.txt.gz`, the whole lines, with their line numbers, of the
+  steps whose extension lies within `ARTEFACT_FLANK` (default 40,000) or `REGION_FLANK` (default
+  10,000) bases of the place.
+- `contigs/`, `inputs.tsv`, `versions.txt` (with the MD5 sums of `RELEASE` and of the tables),
+  `MISSING.txt`.
+
+Limits of time: `MAX_PLACE_SECONDS` for one raw contig file (default 1800), `MAX_SELF_SECONDS`
+for part B (5400), `MAX_LOG_SECONDS` for one archive of logs (5400); nothing starts or goes on
+after `BUDGET_SECONDS` (11700) from the start of the job, so that what is done is archived and
+copied back before the limit of the job. What is stopped, fails or is left out is named in
+`MISSING.txt`, and the job goes on. To send back: `<V2>/diagnosis/batch2.tar.gz` (no FASTA file).
+The job log is `~/AMA15_DIAG_batch2_<job ID>.out`; it ends with the size of the archive and the
+content of `MISSING.txt`.
+
 ## Tests
 
 `bash tests/run_batch1_test.sh OUTDIR` (bash, GNU tar, python3): a small stand-in tree
@@ -154,3 +220,32 @@ deleted; a second run with the same name, malformed `BARS`, a missing `MERGED` a
 fork with another checksum were refused before any job. The same run with the scratch functions of
 the real `config.sh` gave the same checks. Not tested: Slurm, Singularity and the NOVOLoci image
 themselves.
+
+`bash tests/run_batch2_test.sh OUTDIR` (bash, git, python3, GNU tar, minimap2): first
+`tests/check_paf_table.py`, which checks `paf_table.py` on three alignments written by hand (both
+strands, N, gaps, a sequence aligned to itself along its diagonal); then a stand-in tree
+(`tests/make_tree2.py`): a release of two 80-kb haplotypes 2 % apart, with a stretch that both
+share, a stretch present twice on the same strand and one on opposite strands; raw contigs with
+known differences from it (3 other bases, 300 bases fewer, 120 more; a contig on the other strand;
+a contig made of a stretch of each haplotype; a contig of other sequence); per-seed logs whose
+steps add known stretches of a contig, on both strands, with a step whose extension has one
+changed base, a step whose extension is not in the contig, and a step that starts 1,500 bases
+before the end of the one before; tables of places. minimap2 itself runs. Run on 2026-12-24 with
+bash 5.2, GNU tar 1.35, minimap2 2.31, and Python 3.13 then Python 3.6.15: each time 7 of 7 checks
+of `paf_table.py` and 43 of 43 checks of the archive passed (every alignment, gap, 10-kb stretch
+and identical run as made; every step with its place, strand and kind of match; the windows hold
+the expected steps). Also
+checked there: `MAX_SELF` and `MAX_CG` reached are named in `MISSING.txt`; part C alone; with a
+stand-in for a minimap2 that does not end (`tests/bin_slow/`) and limits of 2 s, both commands
+were stopped and named, no process was left and the job ended with status 0; with
+`BUDGET_SECONDS=0` nothing started and the three parts said so; the scratch directory was
+deleted each time; a second run with the same name, malformed `PARTS`, a limit that is no number,
+a release with another MD5 sum, a Git LFS pointer in place of the release, a table without its
+columns and a missing `V2` were refused before any job. The same run with the scratch functions
+of the real `config.sh` gave the same checks. `shellcheck` reports nothing; the Python scripts
+need Python 3.5 or later (`vermin`). Speeds measured on two cores with Python 3.6.15: the
+self-alignment and its tables for a made-up genome of two 4-Mb haplotypes 4 % apart, with repeats,
+took 9 s (peak memory of minimap2 0.8 GB); `log_steps.py` read 1.5 million lines per second of a
+real per-seed log repeated to 10 million lines (2.9 million with Python 3.13), and read a made-up
+log of 4.8 million lines and located its 2,313 steps in a 13-Mb contig in 4 s. Not tested: Slurm,
+Singularity and the minimap2 image themselves.

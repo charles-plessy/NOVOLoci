@@ -1,0 +1,6 @@
+#!/bin/bash
+# Stand-in for a minimap2 that does not end, for the test of the time limits: it answers
+# --version, and otherwise starts a process and waits for it.
+if [ "${1:-}" = --version ]; then echo "2.31-stand-in"; exit 0; fi
+sleep 120 &
+wait
