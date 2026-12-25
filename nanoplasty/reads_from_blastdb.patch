@@ -1,0 +1,1953 @@
+--- a/NANOPlasty0.7.pl
++++ b/NANOPlasty0.7.pl
+@@ -10,7 +10,7 @@
+ 
+ use strict;
+ 
+-my @modules = ("Getopt::Long", "MCE::Child", "MCE::Channel", "Parallel::ForkManager");
++my @modules = ("Getopt::Long", "MCE::Child", "MCE::Channel");
+ 
+ foreach my $module (@modules) 
+ {
+@@ -29,15 +29,12 @@
+ MCE::Child->import();
+ require MCE::Channel;
+ MCE::Channel->import();
+-require Parallel::ForkManager;
+-Parallel::ForkManager->import();
+ require MCE;
+ MCE->import();
+ 
+ use MCE::Channel;
+ use MCE::Child;
+ #use MCE::Channel::Threads;
+-use Parallel::ForkManager;
+ use IO::Handle;
+ use Time::HiRes qw(time);
+ use Time::HiRes qw(sleep);
+@@ -57,7 +54,6 @@
+ my $mito_limit       = "900000000";
+ my $restart_check = "";
+ my $db_precheck_done = 0;
+-my %kept_unzipped_reads;   # .gz inputs unzipped in this run, so a depth restart doesn't unzip them again
+ my $streamed_reads_NP = "";
+ my $streamed_reads_PB = "";   # the same for the PacBio reads
+ my $PB_target_depth = 75;
+@@ -250,10 +246,6 @@
+ undef %quality_scores_gap;
+ my %assembled_reads;
+ undef %assembled_reads;
+-my %printed_reads_NP;
+-undef %printed_reads_NP;
+-my %printed_reads_PB;
+-undef %printed_reads_PB;
+ my %cut_repeat_seq;
+ undef %cut_repeat_seq;
+ #my %position_correction;
+@@ -1083,27 +1075,200 @@
+     die "\nMax Threads: '$maxProcs' has to be a value above 1!\n";
+ }
+ 
+-my $tmp_sequences_directory_NP = $output_path."tmp_sequences_NP";
+-my $tmp_sequences_directory_PB = $output_path."tmp_sequences_PB";
++#Reads taken from the BLAST databases---------------------------------------------------------------------------------------------------
++#makeblastdb keeps every sequence that it is given, so the databases that blastn searches also serve as the store of the reads and
++#there is no other copy. For each database, or each volume (<name>.00, <name>.01, ...) of a large one:
++#  .nin  a header, then three tables of 4-byte big-endian offsets, one entry per read and one more: header of the read in .nhr,
++#        its bases in .nsq, its other letters in .nsq
++#  .nsq  2 bits per base (A C G T = 0 1 2 3, first base in the high bits; the two low bits of the last byte are the number of
++#        bases in that byte), then the runs of other letters (N, R, ...) if the read has any
++#  .nhr  the header, with the id of the read
++#Database versions 4 and 5 are known. Letters come back in upper case.
++my @bdb_letters = split //, "-ACMGRSVTWYHKDBN";
++my @bdb_four_bases = map { my $byte = $_; join "", map { substr("ACGT", ($byte >> $_) & 3, 1) } (6, 4, 2, 0) } (0..255);
+ 
+-if ($input_reads_DB_folder_NP eq "" && $NP_reads ne "")
++#Opens databases (names as for blastn -db) and lists their reads. A read id is <database>a<number>a<folder>: with one database of all reads,
++#1a<number>a<folder>. NOVOLoci 1.0 and NANOPlasty 0.7 make several databases and number them.
++sub bdb_open
+ {
+-    mkdir $tmp_sequences_directory_NP;
++    my %bdb = ('pid' => $$, 'reads' => 0, 'volumes' => []);
++    foreach my $name (@_)
++    {
++        my @volumes = ($name);
++        if (!(-e $name.".nin") && -e $name.".00.nin")
++        {
++            @volumes = ();
++            while (-e sprintf("%s.%02d.nin", $name, scalar(@volumes)))
++            {
++                push @volumes, sprintf("%s.%02d", $name, scalar(@volumes));
++            }
++        }
++        foreach my $volume (@volumes)
++        {
++            my ($v, @ids) = bdb_open_volume($volume);
++            push @{$bdb{'volumes'}}, $v;
++            for (my $i = 0; $i < @ids; $i++)
++            {
++                #12 bytes per read number: volume (from 1; 0 for a read that was left out), rank in the volume, folder
++                my ($database, $number, $folder) = split /a/, $ids[$i];
++                vec($bdb{'where'}{$database}, 3*$number, 32) = @{$bdb{'volumes'}};
++                vec($bdb{'where'}{$database}, 3*$number+1, 32) = $i;
++                vec($bdb{'where'}{$database}, 3*$number+2, 32) = $folder;
++            }
++            $bdb{'reads'} += @ids;
++        }
++    }
++    return \%bdb;
+ }
+-if ($input_reads_DB_folder_PB eq "" && $PB_reads ne "")
++
++sub bdb_open_volume
+ {
+-    mkdir $tmp_sequences_directory_PB;
++    my ($volume) = @_;
++    my %text;
++    foreach my $type ('nin', 'nhr')
++    {
++        open(my $fh, "<", $volume.".".$type) or die "\nCan't open the BLAST database file ".$volume.".".$type.", $!\n";
++        binmode($fh);
++        local $/;
++        $text{$type} = <$fh>;
++        close $fh;
++    }
++    my ($version, $protein) = unpack("NN", $text{'nin'});
++    die "\nThe BLAST database ".$volume." has version ".$version.", only versions 4 and 5 can be read\n" unless ($version == 4 || $version == 5);
++    die "\nThe BLAST database ".$volume." is not a nucleotide database\n" if ($protein != 0);
++    #title and date, with the volume number and the name of another file in version 5
++    my $at = ($version == 5) ? 12 : 8;
++    foreach (1..($version == 5 ? 3 : 2))
++    {
++        $at += 4+unpack("N", substr($text{'nin'}, $at, 4));
++    }
++    my $count = unpack("N", substr($text{'nin'}, $at, 4));
++    my $table = 4*($count+1);
++    $at += 16;
++    my @headers = unpack("N*", substr($text{'nin'}, $at, $table));
++    my %v = ('name' => $volume, 'bases' => substr($text{'nin'}, $at+$table, $table), 'others' => substr($text{'nin'}, $at+2*$table, $table));
++    bdb_open_bases(\%v);
++    die "\nThe BLAST database ".$volume." is not complete\n" unless (length($text{'nin'}) == $at+3*$table && length($text{'nhr'}) == $headers[-1]
++        && (-s $v{'nsq'}) == unpack("N", substr($v{'bases'}, -4)));
++    my @ids;
++    for (my $i = 0; $i < $count; $i++)
++    {
++        substr($text{'nhr'}, $headers[$i], $headers[$i+1]-$headers[$i]) =~ m/\x1a.(\d+a\d+a\d+)/s or die "\nSequence ".($i+1)." of the BLAST database ".$volume." has no read id\n";
++        push @ids, $1;
++    }
++    return (\%v, @ids);
+ }
+ 
+-if ($input_reads_DB_folder_NP ne "")
++sub bdb_open_bases
+ {
+-    $tmp_sequences_directory_NP = $input_reads_DB_folder_NP."tmp_sequences_NP";
++    my ($v) = @_;
++    open($v->{'nsq'}, "<", $v->{'name'}.".nsq") or die "\nCan't open the BLAST database file ".$v->{'name'}.".nsq, $!\n";
++    binmode($v->{'nsq'});
+ }
+-if ($input_reads_DB_folder_PB ne "")
++
++#The sequence of a read, or nothing when the databases do not have it
++sub bdb_read
++{
++    my ($bdb, $id) = @_;
++    my ($database, $number, $folder) = ($id =~ m/^(\d+)a(\d+)a(\d+)$/) or return undef;
++    return undef unless (exists($bdb->{'where'}{$database}));
++    my ($volume, $i, $folder_tmp) = map { vec($bdb->{'where'}{$database}, 3*$number+$_, 32) } (0, 1, 2);
++    return undef if ($volume == 0 || $folder_tmp != $folder);
++    if ($bdb->{'pid'} != $$)
++    {
++        #a child process does not share the position in the files with its parent
++        bdb_open_bases($_) foreach (@{$bdb->{'volumes'}});
++        $bdb->{'pid'} = $$;
++    }
++    my $v = $bdb->{'volumes'}[$volume-1];
++    my ($start, $end) = unpack("NN", substr($v->{'bases'}, 4*$i, 8));
++    my $others = unpack("N", substr($v->{'others'}, 4*$i, 4));
++    my $data = "";
++    sysseek($v->{'nsq'}, $start, 0);
++    while (length($data) < $end-$start)
++    {
++        sysread($v->{'nsq'}, $data, $end-$start-length($data), length($data)) or die "\nCan't read the BLAST database file ".$v->{'name'}.".nsq, $!\n";
++    }
++    my $bytes = $others-$start;
++    my $sequence = join "", @bdb_four_bases[unpack("C".$bytes, $data)];
++    substr($sequence, 4*($bytes-1)+(ord(substr($data, $bytes-1, 1)) & 3)) = "";
++    if ($end > $others)
++    {
++        #a count, then for each run of a letter: 4 bits for the letter, 4 for the length-1 and 24 for the position; in a
++        #sequence over 16 Mb (high bit of the count), 4 bits, 12 bits and 4 more bytes
++        my ($count, @runs) = unpack("N*", substr($data, $bytes));
++        while (@runs)
++        {
++            my $run = shift @runs;
++            my ($length, $position) = ($count & 0x80000000) ? (($run >> 16) & 0xfff, shift @runs) : (($run >> 24) & 0xf, $run & 0xffffff);
++            substr($sequence, $position, $length+1) = $bdb_letters[$run >> 28] x ($length+1);
++        }
++    }
++    return $sequence;
++}
++
++#All reads in the order in which NOVOLoci 1.0 went through its folders of one file per read (database, folder and number sorted as text),
++#so that the same seeds are tried. Returns the number of reads; bdb_seed_id gives the id of the k-th (from 0).
++sub bdb_seed_order
++{
++    my ($bdb) = @_;
++    unless (exists($bdb->{'order'}))
++    {
++        $bdb->{'order'} = "";
++        foreach my $database (sort map { $_."a" } keys %{$bdb->{'where'}})
++        {
++            chop($database);
++            my @where = unpack("N*", $bdb->{'where'}{$database});
++            my %numbers;
++            for (my $number = 0; 3*$number < @where; $number++)
++            {
++                push @{$numbers{$where[3*$number+2]}}, $number if ($where[3*$number] > 0);
++            }
++            foreach my $folder (sort keys %numbers)
++            {
++                foreach my $number (sort map { $_."a" } @{$numbers{$folder}})
++                {
++                    chop($number);
++                    $bdb->{'order'} .= pack("NNN", $database, $number, $folder);
++                }
++            }
++        }
++    }
++    return length($bdb->{'order'})/12;
++}
++
++sub bdb_seed_id
+ {
+-    $tmp_sequences_directory_PB = $input_reads_DB_folder_PB."tmp_sequences_PB";
++    my ($bdb, $k) = @_;
++    return join "a", unpack("NNN", substr($bdb->{'order'}, 12*$k, 12));
+ }
+ 
++#Divides the reads between the blastn that search them at the same time, so that a search uses several CPUs. NOVOLoci 1.0 does this when it makes
++#the databases, one for each blastn. Here it is done when a run starts: small alias files, <path>1.nal, <path>2.nal..., each give a range of the
++#reads, and the index stays in one piece. Takes and returns a list of numbers and names (as for blastn -db). As many databases as ranges, or more,
++#are returned as they are: one blastn for each
++sub bdb_ranges
++{
++    my ($bdb, $ranges, $path, %databases) = @_;
++    $ranges = $bdb->{'reads'} if ($ranges > $bdb->{'reads'});
++    return %databases if (keys %databases >= $ranges);
++    require Cwd;
++    my $names = join " ", map { '"'.(m/^\// ? "" : Cwd::getcwd()."/").$_.'"' } sort values %databases;
++    %databases = ();
++    foreach my $k (1..$ranges)
++    {
++        open(my $fh, ">", $path.$k.".nal") or die "\nCan't open file ".$path.$k.".nal, $!\n";
++        print $fh "TITLE Reads, range ".$k." of ".$ranges."\nDBLIST ".$names."\n";
++        print $fh "FIRST_OID ".(int(($k-1)*$bdb->{'reads'}/$ranges)+1)."\nLAST_OID ".int($k*$bdb->{'reads'}/$ranges)."\n";
++        close $fh;
++        $databases{$k} = $path.$k;
++    }
++    return %databases;
++}
++
++my $bdb_NP;
++my $bdb_PB;
++
+ my $directory_DB_NP = $output_path."BLAST_DB_NP";
+ my $directory_DB_PB = $output_path."BLAST_DB_PB";
+ 
+@@ -1517,10 +1682,6 @@
+     print "...OK\n\n";
+ }
+ 
+-my %delete_input_files;
+-undef %delete_input_files;
+-my %original_input_files;
+-undef %original_input_files;
+ my @QUALITY_HASH;
+ 
+ my $maxProcs_tmp = $maxProcs-1;
+@@ -1626,54 +1787,11 @@
+ my $N50_filtered_NP = '0';
+ my @read_lengths_NP;
+ 
+-my $pm = new Parallel::ForkManager($maxProcs_tmp);
+ my %ret_data_NP;
+ undef %ret_data_NP;
+ my %ret_data2_NP;
+ undef %ret_data2_NP;
+ 
+-$pm->run_on_finish(
+-sub
+-{ 
+-    my @str = @_;
+-    my %hash_tmp = %{$str[5]};
+-    my $pid = $str[0];
+-
+-    # retrieve data structure from child
+-    if (defined($pid))
+-    {  # children are not forced to send anything
+-        my $string = $hash_tmp{'1'};  # child passed a string reference
+-        my $string2 = $hash_tmp{'2'};
+-        my $string3 = $hash_tmp{'3'};
+-        my $string4 = $hash_tmp{'4'};
+-        my $string5 = $hash_tmp{'5'};
+-        my $string6 = $hash_tmp{'6'};
+-        my $string7 = $hash_tmp{'7'};
+-        my $string8 = $hash_tmp{'8'};
+-        my @string9 = @{$hash_tmp{'9'}};
+-        my $string10 = $hash_tmp{'10'};
+-        $been_reduced = "yes" if (defined($string10) && $string10 ne "");   # any child that reduced
+-
+-        $ret_data_NP{$pid} = $string;
+-        $ret_data2_NP{$pid} = $string3;
+-        $read_count_NP += $string2;
+-        $total_read_length_NP += $string4;
+-        if ($string6 > $max_read_length_NP)
+-        {
+-            $max_read_length_NP = $string6;
+-        }
+-        if ($string5 < $min_read_length_NP || $min_read_length_NP eq '0')
+-        {
+-            $min_read_length_NP = $string5;
+-        }
+-        $removed_reads_min_NP += $string7;
+-        $removed_reads_total_length_NP += $string8;
+-        @read_lengths_NP = (@read_lengths_NP, @string9);
+-    }
+-    #else {  # problems occurring during storage or retrieval will throw a warning
+-  #print qq|No message received from child process $data_structure_reference!\n|;
+-#}
+-});
+ 
+ my $long_id_NP = '0';
+ my $read_limit = "10000000000000000000000000000000000000000000000000000";
+@@ -1718,10 +1836,9 @@
+     my %NP_reads;
+     undef %NP_reads;
+     my $stream_message_NP = "";
+-    my $count_files = '0';
++    my $streamed_file_NP = "";
+     if ($NP_reads ne "")
+     {
+-        my $disered_db_count = $maxProcs_tmp;
+         if ($NP_check_directory eq "yes")
+         {
+             opendir(DIR_NP, $NP_reads) or die "Could not open $NP_reads\n";
+@@ -1731,10 +1848,7 @@
+                 my $last5 = substr $filename, -5;
+                 if ($last5 eq "fasta" || $last5 eq "fastq" || $last5 eq "tq.gz" || $last5 eq "ta.gz" || $last5 eq "q.bz2" || $last5 eq "a.bz2")
+                 {
+-                    $count_files++;
+-                    my $NP_reads_tmp = $NP_reads.$filename;
+-                    $NP_reads{$NP_reads_tmp} = $count_files."a";
+-                    $original_input_files{$NP_reads_tmp} = undef;      
++                    $NP_reads{$NP_reads.$filename} = undef;
+                 }
+                 elsif ($filename ne "." && $filename ne "..")
+                 {
+@@ -1746,22 +1860,14 @@
+         }
+         else
+         {
+-            $NP_reads{$NP_reads} = "1a";
+-            $original_input_files{$NP_reads} = undef;
+-            $count_files++;
++            $NP_reads{$NP_reads} = undef;
+         }
+ 
+-        #my $total_filesize = '0';
+-        my $total_lines = '0';
+-        #my %file_sizes;
+-        #undef %file_sizes;
+-        my %file_lines;
+-        undef %file_lines;
+         
+         # The assembly uses at most $chloro_limit / $mito_plant_limit / $mito_limit bp of reads, but the whole input was
+         # unzipped, counted and split first (hours for a 450 GB .gz). When the inputs hold well over the limit
+         # (estimated from their size and first 8 MB), the reads are taken from the start of each input instead,
+-        # written straight into pieces like the ones split makes, and the rest of the input is not read.
++        # written into one file, and the rest of the input is not read.
+         my $stream_limit_NP = "";
+         if ($type eq "chloro" && $chloro_limit ne "")
+         {
+@@ -1808,289 +1914,63 @@
+             {
+                 $streamed_reads_NP = "yes";
+                 my @stream_files = sort keys %NP_reads;
+-                my ($left_early_tmp, $pieces_tmp, $streamed_bp_tmp) = stream_read_pieces(\@stream_files, \%estimated_selected_bp, $stream_limit_NP, $minimum_read_length_NP, $maxProcs_tmp, $directory_DB_NP.$output_path_test, $gunzip_tool);
+-                # The pieces are picked up from the DB folder below, like split pieces
+-                foreach my $NP_reads_tmp (@stream_files)
+-                {
+-                    delete $NP_reads{$NP_reads_tmp};
+-                }
++                my ($left_early_tmp, $pieces_tmp, $streamed_bp_tmp) = stream_read_pieces(\@stream_files, \%estimated_selected_bp, $stream_limit_NP, $minimum_read_length_NP, 1, $directory_DB_NP.$output_path_test, $gunzip_tool);
++                $streamed_file_NP = $directory_DB_NP.$output_path_test."stream_001.fasta";
++                %NP_reads = ($streamed_file_NP => undef);
+                 $been_reduced = "yes" if ($left_early_tmp ne "");
+                 my $taken_tmp = "taken from the start";
+                 $taken_tmp = "the whole input" if ($left_early_tmp eq "");
+                 my $input_size_tmp = sprintf("%.1f", $estimated_total_bp/1000000000)." Gbp";
+                 $input_size_tmp = sprintf("%.1f", $estimated_total_bp/1000000)." Mbp" if ($estimated_total_bp < 1000000000);
+-                $stream_message_NP = "Large input, about ".$input_size_tmp." (estimated): ".sprintf("%.1f", $streamed_bp_tmp/1000000)." Mbp of reads >= ".$minimum_read_length_NP." bp, ".$taken_tmp.", in ".$pieces_tmp." pieces\n";
++                $stream_message_NP = "Large input, about ".$input_size_tmp." (estimated): ".sprintf("%.1f", $streamed_bp_tmp/1000000)." Mbp of reads >= ".$minimum_read_length_NP." bp, ".$taken_tmp."\n";
+             }
+         }
+ 
+-        foreach my $NP_reads_tmp (keys %NP_reads)
+-        {
+-            #my $filesize = "";
+-            my $check_zip_long = substr $NP_reads_tmp, -2;
+-            my $check_zip_long2 = substr $NP_reads_tmp, -3;           
+-            
+-            if ($check_zip_long eq "gz")
+-            {
+-                #my $FILE_LONG;
+-                #open $FILE_LONG, '<:raw', $NP_reads_tmp or die "Could not open file '$NP_reads_tmp': $!";
+-                #seek $FILE_LONG, -4, 2;  # Seek to four bytes from the end of the file
+-                
+-                #my $buf;
+-                #read $FILE_LONG, $buf, 4;  # Read the last four bytes
+-                #my $uncompressed_size = unpack 'V', $buf;  # Unpack the four bytes as a little-endian unsigned integer
+-                #$total_filesize += $uncompressed_size;    
+-                #close $FILE_LONG;
+-                
+-                my $new_filename = substr $NP_reads_tmp, 0, -3;
+-                my @new_filename = split /$output_path_test/, $new_filename;
+-                my $g = @new_filename;
+-                $g--;
+-                $new_filename = $output_path.$new_filename[$g];
+-                # A depth restart (goto RESTART) reuses the copy unzipped in the first pass
+-                unless (exists($kept_unzipped_reads{$new_filename}) && -s $new_filename)
+-                {
+-                    my $return_value = system($gunzip_tool." -c -q -k -d ".$NP_reads_tmp." > ".$new_filename);
+-                    $kept_unzipped_reads{$new_filename} = undef if ($return_value == 0);
+-                }
+-                
+-                $delete_input_files{$new_filename} = undef;
+-                
+-                #$file_sizes{$new_filename}{'2'} = $uncompressed_size;
+-                $NP_reads{$new_filename} = $NP_reads{$NP_reads_tmp};
+-                delete $NP_reads{$NP_reads_tmp};
+-                my $count_lines = qx(wc -l $new_filename);
+-                chomp($count_lines);
+-                my @count_lines = split ' ', $count_lines;
+-                $total_lines += $count_lines[0];
+-                $file_lines{$new_filename} = $count_lines[0];
+-            }
+-            elsif ($check_zip_long2 eq "bz2")
+-            {
+-                die "Can't read bz2 files, pleas decompress: $NP_reads_tmp, $!\n";
+-            }
+-            elsif ($check_zip_long2 eq "zip")
+-            {
+-                die "Can't read zip files, pleas decompress: $NP_reads_tmp, $!\n";
+-            }
+-            else
+-            {
+-                #$filesize = -s $NP_reads_tmp;
+-                #$total_filesize += $filesize;
+-                #$file_sizes{$NP_reads_tmp}{'2'} = $filesize;
+-                my $count_lines = qx(wc -l $NP_reads_tmp);
+-                chomp($count_lines);
+-                my @count_lines = split ' ', $count_lines;
+-                $total_lines += $count_lines[0];
+-                $file_lines{$NP_reads_tmp} = $count_lines[0];
+-            }        
+-        }
+-        #my $bytes_perDB = int($total_filesize/int(($maxProcs-1)/2))+100000;
+-        my $lines_perDB = int($total_lines/$maxProcs_tmp)+8;
+-        my $adjusted_lines_perDB = (int($lines_perDB/4) * 4)+4;
+-                                                  #print "\n".$lines_perDB.": ".$adjusted_lines_perDB." adjusted lines\n";
+-        
+-        my $NP_reads_DB = "";
+-NP_READS_DB: 
+-        
+-        my $count_total_files = keys %file_lines;
+-        my $count_files_tmp = '0';
+-        my $merge_files_check = "";
+-        my $merge_files_check_first = "";
+-        my %file_lines_merged;
+-        undef %file_lines_merged;
+-        my %NP_reads_tmp;
+-        undef %NP_reads_tmp;
+-     
+-        foreach my $NP_reads_tmp (sort keys %file_lines)
+-        {
+-            $count_files_tmp++;
+-#print $file_lines{$NP_reads_tmp}." FILE_LINES\n";
+-#print $count_files_tmp." COUNT_LINES\n";
+-#print $count_total_files." COUNT_LINES_TOTAL\n";
+-            if ($file_lines{$NP_reads_tmp} > $adjusted_lines_perDB*1.15)
+-            {
+-                my $command_split = "split --additional-suffix=".$NP_reads{$NP_reads_tmp}.".fasta -l ".$adjusted_lines_perDB." ".$NP_reads_tmp." ".$directory_DB_NP.$output_path_test;                   
+-                my $return_value = system($command_split);
+-                
+-                my $expected_files = $file_lines{$NP_reads_tmp}/$adjusted_lines_perDB;
+-                my $expected_files0 = $file_lines{$NP_reads_tmp}/$adjusted_lines_perDB;
+-                if ($expected_files0 > int($expected_files0))
+-                {
+-                    $expected_files = int($expected_files0)+1;
+-                }
+-                my $found_files = 0;
+-
+-                while ($found_files < $expected_files)
+-                {
+-                    $found_files = 0;
+-                    
+-                    # Check for the existence of the expected files
+-                    for my $file (glob("$directory_DB_NP$output_path_test*"))
+-                    {
+-                        if (-s $file)
+-                        {
+-                            $found_files++;
+-                        }
+-                    }           
+-                    # Sleep for a bit if not all files have been found
+-                    sleep(10) if $found_files < $expected_files;
+-                }
+-                delete $NP_reads{$NP_reads_tmp};
+-                delete $file_lines{$NP_reads_tmp};
+-            }
+-            elsif ($merge_files_check ne "")
+-            {
+-                my $combined_lines = $file_lines{$NP_reads_tmp} + $file_lines_merged{$merge_files_check};
+-
+-                if ($combined_lines < $adjusted_lines_perDB*1.15)
+-                {  
+-                    my $output_tmp = $directory_DB_NP.$output_path_test.$count_files_tmp."m".$merge_files_check_first.".fasta";
+-                    my $command_merge = "cat ".$merge_files_check." ".$NP_reads_tmp." > ".$output_tmp;                   
+-                    my $return_value = system($command_merge);
+-                    delete $NP_reads{$NP_reads_tmp};
+-                    delete $NP_reads{$merge_files_check};
+-                    delete $file_lines{$NP_reads_tmp};
+-
+-                    my $time_before_check_tmp = time;
+-COUNT_LINES:                   
+-                    my $count_lines = qx(wc -l $output_tmp);
+-                    chomp($count_lines);
+-                    my @count_lines = split ' ', $count_lines;
+-                    my $count_lines2 = $count_lines[0];
+-
+-                    if ($count_lines2 eq $combined_lines)
+-                    {      
+-                        unless (exists($original_input_files{$merge_files_check}))
+-                        {
+-                            unlink $merge_files_check;
+-                        }
+-                        unless (exists($original_input_files{$NP_reads_tmp}))
+-                        {
+-                            unlink $NP_reads_tmp;
+-                        } 
+-                    }
+-                    elsif (time > $time_before_check_tmp+600)
+-                    {
+-                        print "ERROR: Can't merge input files\n";
+-                        goto END1;
+-                    }
+-                    else
+-                    {
+-                        goto COUNT_LINES;
+-                    }
+-                    
+-                    $NP_reads_tmp{$output_tmp} = $count_files_tmp."m".$merge_files_check_first;
+-                    $merge_files_check = $output_tmp;
+-                    $file_lines_merged{$merge_files_check} = $combined_lines;
+-                    my $output_file_DB_tmp = $directory_DB_NP.$output_path_test.$NP_reads_tmp{$output_tmp}.".fasta"; 
+-                    $delete_input_files{$output_file_DB_tmp} = undef;
+-                    $delete_input_files{$output_tmp} = undef;               
+-                }
+-                elsif ($file_lines_merged{$merge_files_check} > $adjusted_lines_perDB/1.4)
+-                { 
+-                    $NP_reads{$merge_files_check} = $NP_reads_tmp{$merge_files_check}."a";                  
+-                    my $output_file_DB_tmp = $directory_DB_NP.$output_path_test.$NP_reads{$merge_files_check}.".fasta"; 
+-                    $delete_input_files{$output_file_DB_tmp} = undef;
+-                    $merge_files_check = "";
+-                    $merge_files_check_first = "";
+-                }
+-            } 
+-            if ($file_lines{$NP_reads_tmp} < $adjusted_lines_perDB/1.3 && $count_files_tmp < $count_total_files && $count_total_files > $maxProcs_tmp && $merge_files_check eq "")
+-            {
+-                $merge_files_check = $NP_reads_tmp;
+-                $merge_files_check_first = substr $NP_reads{$NP_reads_tmp}, 0, -1;
+-                $NP_reads_tmp{$NP_reads_tmp} = substr $NP_reads{$NP_reads_tmp}, 0, -1;
+-                $file_lines_merged{$NP_reads_tmp} = $file_lines{$NP_reads_tmp};
+-                next;
+-            }
+-            my $output_file_DB_tmp = $directory_DB_NP.$output_path_test.$NP_reads{$NP_reads_tmp}.".fasta"; 
+-            $delete_input_files{$output_file_DB_tmp} = undef;         
+-        }
+-        if ($merge_files_check ne "")
+-        {
+-            $NP_reads{$merge_files_check} = $NP_reads_tmp{$merge_files_check}."a";
+-            $delete_input_files{$merge_files_check} = undef;
+-            my $output_file_DB_tmp = $directory_DB_NP.$output_path_test.$NP_reads{$merge_files_check}.".fasta"; 
+-            $delete_input_files{$output_file_DB_tmp} = undef;
+-        }
+-        
+-        opendir(DIR_NP2, $directory_DB_NP.$output_path_test) or die "Could not open $directory_DB_NP.$output_path_test\n";
+-        my @files = sort readdir(DIR_NP2);
+-        foreach my $filename (@files)
+-        {
+-            my $last5 = substr $filename, -5;
+-            if ($last5 eq "fasta" || $last5 eq "fastq")
+-            {                       
+-                #my $FILE_tmp3;
+-                #open ($FILE_tmp3, '<:raw', $NP_reads_tmp) or die "\n\nCan't open long reads file $NP_reads_tmp, $!\n";
+-                #close $FILE_tmp3;
+-                my $NP_reads_tmp2 = $directory_DB_NP.$output_path_test.$filename;
+-                #substr $filename, -6, 6, "";
+-                $NP_reads{$NP_reads_tmp2} = $count_files."a";
+-                $count_files++;
+-                
+-                $delete_input_files{$NP_reads_tmp2} = undef;
+-                my $output_file_DB_tmp = $directory_DB_NP.$output_path_test.$NP_reads{$NP_reads_tmp2}.".fasta"; 
+-                $delete_input_files{$output_file_DB_tmp} = undef;
+-                
+-                my $count_lines = qx(wc -l $NP_reads_tmp2);
+-                chomp($count_lines);
+-                my @count_lines = split ' ', $count_lines;
+-                $total_lines += $count_lines[0];
+-                $file_lines{$NP_reads_tmp2} = $count_lines[0];
+-            }
+-            elsif ($filename ne "." && $filename ne "..")
+-            {
+-                print "\n".$filename.": File extension not recognized!\n";
+-                print OUTPUT4 "\n".$filename.": File extension not recognized!\n";
+-            }   
+-        }
+-        close DIR_NP2;
+-                
+-        if ($use_quality_scores_NP eq "yes")
+-        {
+-            foreach my $NP_reads_tmp (keys %NP_reads)
+-            {
+-                my $output_file16_tmp  = $output_path."QUALITY_SCORES_TMP_".$NP_reads{$NP_reads_tmp}.".txt";
+-                push @QUALITY_HASH, $output_file16_tmp;
+-            }
+-        }
+-        
+-        my $file_count = keys %NP_reads;
+-        
+-        if ($file_count > $maxProcs_tmp && $NP_reads_DB eq "")
+-        {
+-            $NP_reads_DB = "yes";   
+-            goto NP_READS_DB;
+-        }
+         
+         my $lenght_by_file = "";
+         if ($type eq "chloro" && $chloro_limit ne "")
+         {
+-            $lenght_by_file = $chloro_limit/$file_count
++            $lenght_by_file = $chloro_limit
+         }
+         elsif ($type eq "mito_plant" && $mito_plant_limit ne "")
+         {
+-            $lenght_by_file = $mito_plant_limit/$file_count
++            $lenght_by_file = $mito_plant_limit
+         }
+         elsif ($type eq "mito" && $mito_limit ne "")
+         {
+-            $lenght_by_file = $mito_limit/$file_count
++            $lenght_by_file = $mito_limit
+         }
+         # "Use full dataset = yes": every read is used. No reads are left out, so $been_reduced stays empty and the
+         # depth restart (which raises the limit) cannot fire.
+         $lenght_by_file = "" if ($full_dataset_NP ne "");
+ 
+-#Build local BLAST databse and save reads to disk---------------------------------------------------------------------------
+-    
+-        foreach my $NP_reads_tmp (keys %NP_reads)
++#Build the local BLAST database, one for all reads--------------------------------------------------------------------------
++#makeblastdb takes the reads from a pipe, one input file after the other. The reads do not have to be divided between several databases for a
++#search to use several CPUs: each blastn of a search gets a range of the reads (bdb_ranges)
++
++        mkdir $directory_DB_NP.$output_path_test."1a";
++        my $DB_direc_tmp = $directory_DB_NP.$output_path_test."1a".$output_path_test."1a";
++        my $DB_output_tmp = $directory_DB_NP.$output_path_test."DB_1a_tmp_file.txt";
++        #If makeblastdb stops, go on to the message below
++        local $SIG{PIPE} = sub {};
++        open(OUTPUT_DB_NP1, "|-", "makeblastdb -in - -title NP_reads -dbtype nucl -out ".$DB_direc_tmp." > ".$DB_output_tmp) or die "\nCan't start makeblastdb, $!\n";
++        my $FILE_HASH_TMP;
++        if ($use_quality_scores_NP eq "yes")
+         {
+-            my $pid;
+-            if ($file_count > 1)
+-            {
+-                $pid = $pm->start and next;
+-            }
+-       srand();     
++            my $output_file16_tmp  = $output_path."QUALITY_SCORES_TMP_1a.txt";
++            open($FILE_HASH_TMP, ">".$output_file16_tmp) or die "Can't open file $output_file16_tmp, $!\n";
++            push @QUALITY_HASH, $output_file16_tmp;
++        }
++
++        #The last number of a read id was the folder of its file. The reads are now in the BLAST database only; the ids stay the same
++        my $count_files_in_folder = '0';
++        my $subfolder_name = '1';
++        my $selected_read_length_tmp = '0';
++
++        foreach my $NP_reads_tmp (sort keys %NP_reads)
++        {
++            last if ($lenght_by_file ne "" && $selected_read_length_tmp > $lenght_by_file);
++            die "\nCan't read zip files, please decompress: $NP_reads_tmp\n" if (substr($NP_reads_tmp, -3) eq "zip");
+             my $check_zip_long = substr $NP_reads_tmp, -2;
+             my $check_zip_long2 = substr $NP_reads_tmp, -3;
+             my $firstLine_long;
+@@ -2099,7 +1979,6 @@
+ 
+             my $read_count_tmp = '0';
+             my $total_read_length_tmp = '0';
+-            my $selected_read_length_tmp = '0';
+             my $max_read_length_tmp = '0';
+             my $min_read_length_tmp = '0';
+             my $removed_reads_min_tmp = '0';
+@@ -2162,21 +2041,6 @@
+                 open($FILE_LONG, $NP_reads_tmp) or die "\n\nCan't open long reads file $NP_reads_tmp, $!\n";
+             }
+ 
+-            my $directory_tmp = $output_path."tmp_sequences_NP".$output_path_test.$NP_reads{$NP_reads_tmp};
+-            mkdir $directory_tmp;
+-            my $directory_DB_tmp = $directory_DB_NP.$output_path_test.$NP_reads{$NP_reads_tmp}.$output_path_test;
+-            mkdir $directory_DB_tmp;
+-            
+-            my $output_file_DB_tmp = $directory_DB_NP.$output_path_test.$NP_reads{$NP_reads_tmp}.".fasta";
+-            open(OUTPUT_DB_NP1, ">" .$output_file_DB_tmp) or die "\nCan't open file $output_file_DB_tmp, $!\n";
+-            
+-            my $FILE_HASH_TMP;
+-            
+-            if ($use_quality_scores_NP eq "yes")
+-            {
+-                my $output_file16_tmp  = $output_path."QUALITY_SCORES_TMP_".$NP_reads{$NP_reads_tmp}.".txt";
+-                open($FILE_HASH_TMP, ">".$output_file16_tmp) or die "Can't open file $output_file16_tmp, $!\n";
+-            }
+             
+             my $ww = '1';
+             my $fail_or_pass = "";
+@@ -2186,10 +2050,6 @@
+             my $removed_check = "";
+             my %hash_NP_reads_kmer_tmp;
+             undef %hash_NP_reads_kmer_tmp;
+-            my $count_files_in_folder = '0';
+-            my $subfolder_name = '1';
+-            my $directory_DB_sub_tmp = $output_path."tmp_sequences_NP".$output_path_test.$NP_reads{$NP_reads_tmp}.$output_path_test.$subfolder_name;
+-            mkdir $directory_DB_sub_tmp;
+             
+ FILE_LONG:  while (my $line = <$FILE_LONG>)
+             {
+@@ -2234,10 +2094,10 @@
+                     my $pos_tmp = '0';
+                     $long_id_NP++;
+                     
+-                    $id_tmpi = $NP_reads{$NP_reads_tmp}.$long_id_NP;
++                    $id_tmpi = "1a".$long_id_NP;
+                     if ($keep_read_ids eq "yes")
+                     {
+-                        $id_tmpi = $NP_reads{$NP_reads_tmp}.$id_read;
++                        $id_tmpi = "1a".$id_read;
+                     }
+                     my $length_tmp = length($line);   
+                     $total_read_length_tmp += $length_tmp;
+@@ -2269,17 +2129,8 @@
+                         {
+                             $count_files_in_folder = '1';
+                             $subfolder_name++;
+-                            $directory_DB_sub_tmp = $output_path."tmp_sequences_NP".$output_path_test.$NP_reads{$NP_reads_tmp}.$output_path_test.$subfolder_name;
+-                            mkdir $directory_DB_sub_tmp;
+                         }
+                         $id_tmpi .= "a".$subfolder_name;
+-                        my $output_file_NP1  = $directory_tmp.$output_path_test.$subfolder_name.$output_path_test."sequence_tmp_NP_".$id_tmpi.".fasta";
+-                        unless (-e $output_file_NP1)
+-                        {
+-                            open(OUTPUT_LONG_NP1, ">" .$output_file_NP1) or die "\nCan't open file $output_file_NP1, $!\n";
+-                            print OUTPUT_LONG_NP1 $line;
+-                            close OUTPUT_LONG_NP1;
+-                        }
+                         print OUTPUT_DB_NP1 ">".$id_tmpi."\n";
+                         print OUTPUT_DB_NP1 $line."\n";
+                         $removed_check = "";
+@@ -2335,50 +2186,30 @@
+             }
+             
+             close $FILE_LONG;
+-            if ($use_quality_scores_NP eq "yes")
++
++            $read_count_NP += $read_count_tmp;
++            $total_read_length_NP += $total_read_length_tmp;
++            if ($max_read_length_tmp > $max_read_length_NP)
+             {
+-                close $FILE_HASH_TMP;
+-            }
+-            close OUTPUT_DB_NP1;
+-            
+-            my $DB_direc_tmp = $directory_DB_tmp.$NP_reads{$NP_reads_tmp};
+-            my $DB_output_tmp = $directory_DB_NP.$output_path_test."DB_".$NP_reads{$NP_reads_tmp}."_tmp_file.txt";    
+-            my $command_make_DB = "makeblastdb -in ".$output_file_DB_tmp." -dbtype nucl -out ".$DB_direc_tmp." > ".$DB_output_tmp."";
+-            system($command_make_DB);
+-                      
+-            my %hash_tmp;
+-            undef %hash_tmp;
+-            if ($file_count > 1)
+-            {
+-                $hash_tmp{'1'} = $DB_direc_tmp;
+-                $hash_tmp{'2'} = $read_count_tmp;
+-                $hash_tmp{'3'} = $DB_output_tmp;
+-                $hash_tmp{'4'} = $total_read_length_tmp;
+-                $hash_tmp{'5'} = $min_read_length_tmp;
+-                $hash_tmp{'6'} = $max_read_length_tmp;
+-                $hash_tmp{'7'} = $removed_reads_min_tmp;
+-                $hash_tmp{'8'} = $removed_reads_total_length_tmp;
+-                $hash_tmp{'9'} = [@read_lengths_tmp];
+-                $hash_tmp{'10'} = $been_reduced;   # propagate read-reduction flag to the parent
+-                $pm->finish(0, \%hash_tmp);
++                $max_read_length_NP = $max_read_length_tmp;
+             }
+-            else
++            if ($min_read_length_NP eq '0' || ($read_count_tmp > 0 && $min_read_length_tmp < $min_read_length_NP))
+             {
+-                $ret_data_NP{'1'} = $DB_direc_tmp;
+-                $ret_data2_NP{'1'} = $DB_output_tmp;
+-                $read_count_NP += $read_count_tmp;
+-                $total_read_length_NP += $total_read_length_tmp;
+                 $min_read_length_NP = $min_read_length_tmp;
+-                $max_read_length_NP = $max_read_length_tmp;
+-                $removed_reads_min_NP = $removed_reads_min_tmp;
+-                $removed_reads_total_length_NP = $removed_reads_total_length_tmp;
+-                @read_lengths_NP = (@read_lengths_NP, @read_lengths_tmp);
+             }
++            $removed_reads_min_NP += $removed_reads_min_tmp;
++            $removed_reads_total_length_NP += $removed_reads_total_length_tmp;
++            push @read_lengths_NP, @read_lengths_tmp;
+         }
+-        if ($file_count > 1)
++
++        if ($use_quality_scores_NP eq "yes")
+         {
+-            $pm->wait_all_children;
++            close $FILE_HASH_TMP;
+         }
++        close(OUTPUT_DB_NP1) or die "\nmakeblastdb failed, see its message above and in ".$DB_output_tmp."\n";
++        unlink $streamed_file_NP if ($streamed_file_NP ne "");
++        $ret_data_NP{'1'} = $DB_direc_tmp;
++        $ret_data2_NP{'1'} = $DB_output_tmp;
+         #my $long1 = keys %hash_long_reads;
+         #my $long2 = keys %hash_long_reads_kmer;
+         #print $long1." LONG1\n";
+@@ -2594,7 +2425,6 @@
+ {
+     goto SKIP_PACBIO;
+ }
+-undef %original_input_files;
+     
+ my $read_count_PB = '0';
+ my $total_read_length_PB = '0';
+@@ -2606,54 +2436,11 @@
+ my $N50_filtered_PB = '0';
+ my @read_lengths_PB;
+ 
+-my $pm_PB = new Parallel::ForkManager($maxProcs_tmp);
+ my %ret_data_PB;
+ undef %ret_data_PB;
+ my %ret_data2_PB;
+ undef %ret_data2_PB;
+ 
+-$pm_PB->run_on_finish(
+-sub
+-{ 
+-    my @str = @_;
+-    my %hash_tmp = %{$str[5]};
+-    my $pid_PB = $str[0];
+-
+-    # retrieve data structure from child
+-    if (defined($pid_PB))
+-    {  # children are not forced to send anything
+-        my $string = $hash_tmp{'1'};  # child passed a string reference
+-        my $string2 = $hash_tmp{'2'};
+-        my $string3 = $hash_tmp{'3'};
+-        my $string4 = $hash_tmp{'4'};
+-        my $string5 = $hash_tmp{'5'};
+-        my $string6 = $hash_tmp{'6'};
+-        my $string7 = $hash_tmp{'7'};
+-        my $string8 = $hash_tmp{'8'};
+-        my @string9 = @{$hash_tmp{'9'}};
+-        my $string10 = $hash_tmp{'10'};
+-        $been_reduced = "yes" if (defined($string10) && $string10 ne "");   # any child that reduced
+-
+-        $ret_data_PB{$pid_PB} = $string;
+-        $ret_data2_PB{$pid_PB} = $string3;
+-        $read_count_PB += $string2;
+-        $total_read_length_PB += $string4;
+-        if ($string6 > $max_read_length_PB)
+-        {
+-            $max_read_length_PB = $string6;
+-        }
+-        if ($string5 < $min_read_length_PB || $min_read_length_PB eq '0')
+-        {
+-            $min_read_length_PB = $string5;
+-        }
+-        $removed_reads_min_PB += $string7;
+-        $removed_reads_total_length_PB += $string8;
+-        @read_lengths_PB = (@read_lengths_PB, @string9);
+-    }
+-    #else {  # problems occurring during storage or retrieval will throw a warning
+-  #print qq|No message received from child process $data_structure_reference!\n|;
+-#}
+-});
+ 
+ my $long_id_PB = '0';
+ # Estimated bp in the PacBio input, kept when the read limit stopped the loading before the end of the
+@@ -2693,11 +2480,10 @@
+     my %PB_reads;
+     undef %PB_reads;
+     my $stream_message_PB = "";
+-    my $count_files = '1';
++    my $streamed_file_PB = "";
+    
+     if ($PB_reads ne "")
+     {
+-        my $disered_db_count = $maxProcs_tmp;
+         if ($PB_check_directory eq "yes")
+         {
+             opendir(DIR_PB, $PB_reads) or die "Could not open $PB_reads\n";
+@@ -2707,10 +2493,7 @@
+                 my $last5 = substr $filename, -5;
+                 if ($last5 eq "fasta" || $last5 eq "fastq" || $last5 eq "tq.gz" || $last5 eq "ta.gz" || $last5 eq "q.bz2" || $last5 eq "a.bz2")
+                 {
+-                    my $PB_reads_tmp = $PB_reads.$filename;
+-                    $PB_reads{$PB_reads_tmp} = $count_files."a";
+-                    $original_input_files{$PB_reads_tmp} = undef;
+-                    $count_files++;
++                    $PB_reads{$PB_reads.$filename} = undef;
+                 }
+                 elsif ($filename ne "." && $filename ne "..")
+                 {
+@@ -2722,19 +2505,13 @@
+         }
+         else
+         {
+-            $PB_reads{$PB_reads} = "1a";
+-            $original_input_files{$PB_reads} = undef;
+-            $count_files++;
++            $PB_reads{$PB_reads} = undef;
+         }
+         
+-        my $total_lines = '0';
+-        my %file_lines;
+-        undef %file_lines;
+ 
+         # As for the Nanopore reads: the assembly uses at most $chloro_limit / $mito_plant_limit / $mito_limit bp of
+         # reads. When the inputs hold well over the limit (estimated from their size and first 8 MB), the reads are
+-        # taken from the start of each input, written straight into pieces like the ones split makes, and the rest
+-        # of the input is not read.
++        # taken from the start of each input, written into one file, and the rest of the input is not read.
+         my $stream_limit_PB = "";
+         if ($type eq "chloro" && $chloro_limit ne "")
+         {
+@@ -2785,264 +2562,62 @@
+             {
+                 $streamed_reads_PB = "yes";
+                 my @stream_files = sort keys %PB_reads;
+-                my ($left_early_tmp, $pieces_tmp, $streamed_bp_tmp) = stream_read_pieces(\@stream_files, \%estimated_selected_bp, $stream_limit_PB, $minimum_read_length_PB, $maxProcs_tmp, $directory_DB_PB.$output_path_test, $gunzip_tool);
+-                # The pieces are picked up from the DB folder below, like split pieces
+-                foreach my $PB_reads_tmp (@stream_files)
+-                {
+-                    delete $PB_reads{$PB_reads_tmp};
+-                }
++                my ($left_early_tmp, $pieces_tmp, $streamed_bp_tmp) = stream_read_pieces(\@stream_files, \%estimated_selected_bp, $stream_limit_PB, $minimum_read_length_PB, 1, $directory_DB_PB.$output_path_test, $gunzip_tool);
++                $streamed_file_PB = $directory_DB_PB.$output_path_test."stream_001.fasta";
++                %PB_reads = ($streamed_file_PB => undef);
+                 $been_reduced = "yes" if ($left_early_tmp ne "");
+                 my $taken_tmp = "taken from the start";
+                 $taken_tmp = "the whole input" if ($left_early_tmp eq "");
+                 my $input_size_tmp = sprintf("%.1f", $estimated_total_bp/1000000000)." Gbp";
+                 $input_size_tmp = sprintf("%.1f", $estimated_total_bp/1000000)." Mbp" if ($estimated_total_bp < 1000000000);
+-                $stream_message_PB = "Large input, about ".$input_size_tmp." (estimated): ".sprintf("%.1f", $streamed_bp_tmp/1000000)." Mbp of reads >= ".$minimum_read_length_PB." bp, ".$taken_tmp.", in ".$pieces_tmp." pieces\n";
+-            }
+-        }
+-
+-        foreach my $PB_reads_tmp (keys %PB_reads)
+-        {
+-            my $check_zip_long = substr $PB_reads_tmp, -2;
+-            my $check_zip_long2 = substr $PB_reads_tmp, -3;           
+-            
+-            if ($check_zip_long eq "gz")
+-            {
+-                my $new_filename = substr $PB_reads_tmp, 0, -3;
+-                my @new_filename = split /$output_path_test/, $new_filename;
+-                my $g = @new_filename;
+-                $g--;
+-                $new_filename = $output_path.$new_filename[$g];
+-                # A depth restart (goto RESTART) reuses the copy unzipped in the first pass
+-                unless (exists($kept_unzipped_reads{$new_filename}) && -s $new_filename)
+-                {
+-                    my $return_value = system($gunzip_tool." -c -q -k -d ".$PB_reads_tmp." > ".$new_filename);
+-                    $kept_unzipped_reads{$new_filename} = undef if ($return_value == 0);
+-                }
+-                
+-                $delete_input_files{$new_filename} = undef;
+-                
+-                $PB_reads{$new_filename} = $PB_reads{$PB_reads_tmp};
+-                delete $PB_reads{$PB_reads_tmp};
+-                my $count_lines = qx(wc -l $new_filename);
+-                chomp($count_lines);
+-                my @count_lines = split ' ', $count_lines;
+-                $total_lines += $count_lines[0];
+-                $file_lines{$new_filename} = $count_lines[0];
+-            }
+-            elsif ($check_zip_long2 eq "bz2")
+-            {
+-                die "Can't read bz2 files, pleas decompress: $PB_reads_tmp, $!\n";
+-            }
+-            elsif ($check_zip_long2 eq "zip")
+-            {
+-                die "Can't read zip files, pleas decompress: $PB_reads_tmp, $!\n";
+-            }
+-            else
+-            {
+-
+-                my $count_lines = qx(wc -l $PB_reads_tmp);
+-                chomp($count_lines);
+-                my @count_lines = split ' ', $count_lines;
+-                $total_lines += $count_lines[0];
+-                $file_lines{$PB_reads_tmp} = $count_lines[0];
+-            }        
+-        }
+-        my $lines_perDB = int($total_lines/$maxProcs_tmp)+8;
+-        my $adjusted_lines_perDB = (int($lines_perDB/4) * 4)+4;
+-        my $PB_reads_DB = "";
+-PB_READS_DB: 
+-        
+-        my $count_total_files = keys %file_lines;
+-        my $count_files_tmp = '0';
+-        my $merge_files_check = "";
+-        my $merge_files_check_first = "";
+-        my %file_lines_merged;
+-        undef %file_lines_merged;
+-        my %PB_reads_tmp;
+-        undef %PB_reads_tmp;
+-     
+-        foreach my $PB_reads_tmp (sort keys %file_lines)
+-        {
+-            $count_files_tmp++;
+-
+-            if ($file_lines{$PB_reads_tmp} > $adjusted_lines_perDB*1.15)
+-            {
+-                my $command_split = "split --additional-suffix=".$PB_reads{$PB_reads_tmp}.".fasta -l ".$adjusted_lines_perDB." ".$PB_reads_tmp." ".$directory_DB_PB.$output_path_test;                   
+-                my $return_value = system($command_split);
+-                
+-                my $expected_files = $file_lines{$PB_reads_tmp}/$adjusted_lines_perDB;
+-                my $expected_files0 = $file_lines{$PB_reads_tmp}/$adjusted_lines_perDB;
+-                
+-                if ($expected_files0 > int($expected_files0))
+-                {
+-                    $expected_files = int($expected_files0)+1;
+-                }
+-                my $found_files = 0;
+-
+-                while ($found_files < $expected_files)
+-                {
+-                    $found_files = 0;
+-                    
+-                    # Check for the existence of the expected files
+-                    for my $file (glob("$directory_DB_PB$output_path_test*"))
+-                    {
+-                        if (-s $file)
+-                        {
+-                            $found_files++;
+-                        }
+-                    }           
+-                    # Sleep for a bit if not all files have been found
+-                    sleep(10) if $found_files < $expected_files;
+-                }
+-                delete $PB_reads{$PB_reads_tmp};
+-                delete $file_lines{$PB_reads_tmp};
+-            }
+-            elsif ($merge_files_check ne "")
+-            {
+-                my $combined_lines = $file_lines{$PB_reads_tmp} + $file_lines_merged{$merge_files_check};
+-
+-                if ($combined_lines < $adjusted_lines_perDB*1.15)
+-                {  
+-                    my $output_tmp = $directory_DB_PB.$output_path_test.$count_files_tmp."m".$merge_files_check_first.".fasta";
+-                    my $command_merge = "cat ".$merge_files_check." ".$PB_reads_tmp." > ".$output_tmp;                   
+-                    my $return_value = system($command_merge);
+-                    delete $PB_reads{$PB_reads_tmp};
+-                    delete $PB_reads{$merge_files_check};
+-                    delete $file_lines{$PB_reads_tmp};
+-
+-                    my $time_before_check_tmp = time;
+-COUNT_LINES_PB:                   
+-                    my $count_lines = qx(wc -l $output_tmp);
+-                    chomp($count_lines);
+-                    my @count_lines = split ' ', $count_lines;
+-                    my $count_lines2 = $count_lines[0];
+-
+-                    if ($count_lines2 eq $combined_lines)
+-                    {      
+-                        unless (exists($original_input_files{$merge_files_check}))
+-                        {
+-                            unlink $merge_files_check;
+-                        }
+-                        unless (exists($original_input_files{$PB_reads_tmp}))
+-                        {
+-                            unlink $PB_reads_tmp;
+-                        } 
+-                    }
+-                    elsif (time > $time_before_check_tmp+600)
+-                    {
+-                        print "ERROR: Can't merge input files\n";
+-                        goto END1;
+-                    }
+-                    else
+-                    {
+-                        goto COUNT_LINES_PB;
+-                    }
+-                    
+-                    $PB_reads_tmp{$output_tmp} = $count_files_tmp."m".$merge_files_check_first;
+-                    $merge_files_check = $output_tmp;
+-                    $file_lines_merged{$merge_files_check} = $combined_lines;
+-                    my $output_file_DB_tmp = $directory_DB_PB.$output_path_test.$PB_reads_tmp{$output_tmp}.".fasta"; 
+-                    $delete_input_files{$output_file_DB_tmp} = undef;
+-                    $delete_input_files{$output_tmp} = undef;               
+-                }
+-                elsif ($file_lines_merged{$merge_files_check} > $adjusted_lines_perDB/1.4)
+-                { 
+-                    $PB_reads{$merge_files_check} = $PB_reads_tmp{$merge_files_check}."a";                  
+-                    my $output_file_DB_tmp = $directory_DB_PB.$output_path_test.$PB_reads{$merge_files_check}.".fasta"; 
+-                    $delete_input_files{$output_file_DB_tmp} = undef;
+-                    $merge_files_check = "";
+-                    $merge_files_check_first = "";
+-                }
+-            } 
+-            if ($file_lines{$PB_reads_tmp} < $adjusted_lines_perDB/1.3 && $count_files_tmp < $count_total_files && $count_total_files > $maxProcs_tmp && $merge_files_check eq "")
+-            {
+-                $merge_files_check = $PB_reads_tmp;
+-                $merge_files_check_first = substr $PB_reads{$PB_reads_tmp}, 0, -1;
+-                $PB_reads_tmp{$PB_reads_tmp} = substr $PB_reads{$PB_reads_tmp}, 0, -1;
+-                $file_lines_merged{$PB_reads_tmp} = $file_lines{$PB_reads_tmp};
+-                next;
+-            }
+-            my $output_file_DB_tmp = $directory_DB_PB.$output_path_test.$PB_reads{$PB_reads_tmp}.".fasta"; 
+-            $delete_input_files{$output_file_DB_tmp} = undef;         
+-        }      
+-        if ($merge_files_check ne "")
+-        {
+-            $PB_reads{$merge_files_check} = $PB_reads_tmp{$merge_files_check}."a";
+-            $delete_input_files{$merge_files_check} = undef;
+-            my $output_file_DB_tmp = $directory_DB_PB.$output_path_test.$PB_reads{$merge_files_check}.".fasta"; 
+-            $delete_input_files{$output_file_DB_tmp} = undef;
+-        }
+-        
+-        opendir(DIR_PB2, $directory_DB_PB.$output_path_test) or die "Could not open $directory_DB_PB.$output_path_test\n";
+-        my @files = sort readdir(DIR_PB2);
+-        foreach my $filename (@files)
+-        {
+-            my $last5 = substr $filename, -5;
+-            if ($last5 eq "fasta" || $last5 eq "fastq")
+-            {                       
+-                my $PB_reads_tmp2 = $directory_DB_PB.$output_path_test.$filename;
+-                $PB_reads{$PB_reads_tmp2} = $count_files."a";
+-                $count_files++;
+-                
+-                $delete_input_files{$PB_reads_tmp2} = undef;
+-                my $output_file_DB_tmp = $directory_DB_PB.$output_path_test.$PB_reads{$PB_reads_tmp2}.".fasta"; 
+-                $delete_input_files{$output_file_DB_tmp} = undef;
+-                
+-                my $count_lines = qx(wc -l $PB_reads_tmp2);
+-                chomp($count_lines);
+-                my @count_lines = split ' ', $count_lines;
+-                $total_lines += $count_lines[0];
+-                $file_lines{$PB_reads_tmp2} = $count_lines[0];
++                $stream_message_PB = "Large input, about ".$input_size_tmp." (estimated): ".sprintf("%.1f", $streamed_bp_tmp/1000000)." Mbp of reads >= ".$minimum_read_length_PB." bp, ".$taken_tmp."\n";
+             }
+-            elsif ($filename ne "." && $filename ne "..")
+-            {
+-                print "\n".$filename.": File extension not recognized!\n";
+-                print OUTPUT4 "\n".$filename.": File extension not recognized!\n";
+-            }   
+         }
+-        close DIR_PB2;
+-                
+-        my $file_count = keys %PB_reads;
+ 
+-        if ($file_count > $maxProcs_tmp && $PB_reads_DB eq "")
+-        {
+-            $PB_reads_DB = "yes";
+-            goto PB_READS_DB;
+-        }
+ 
+-        # The read limit of the Nanopore reads, shared over the DB pieces. A piece stops loading at its share and
+-        # $been_reduced is set, so the depth restart can raise the limit when the depth turns out too low.
++        # The read limit of the Nanopore reads. The loading stops at the limit and $been_reduced is set, so the depth
++        # restart can raise the limit when the depth turns out too low.
+         my $lenght_by_file = "";
+         if ($type eq "chloro" && $chloro_limit ne "")
+         {
+-            $lenght_by_file = $chloro_limit/$file_count
++            $lenght_by_file = $chloro_limit
+         }
+         elsif ($type eq "mito_plant" && $mito_plant_limit ne "")
+         {
+-            $lenght_by_file = $mito_plant_limit/$file_count
++            $lenght_by_file = $mito_plant_limit
+         }
+         elsif ($type eq "mito" && $mito_limit ne "")
+         {
+-            $lenght_by_file = $mito_limit/$file_count
++            $lenght_by_file = $mito_limit
+         }
+-        if ($PB_depth_limit_bp ne "" && ($lenght_by_file eq "" || $PB_depth_limit_bp/$file_count < $lenght_by_file))
++        if ($PB_depth_limit_bp ne "" && ($lenght_by_file eq "" || $PB_depth_limit_bp < $lenght_by_file))
+         {
+-            $lenght_by_file = $PB_depth_limit_bp/$file_count;
++            $lenght_by_file = $PB_depth_limit_bp;
+         }
+         # "Use full dataset = yes": every read is used. No reads are left out, so $been_reduced stays empty and the
+         # depth restart (which raises the limit) cannot fire.
+         $lenght_by_file = "" if ($full_dataset_PB ne "");
+       
+-#Build local BLAST databse and save reads to disk---------------------------------------------------------------------------
+-       
+-        foreach my $PB_reads_tmp (keys %PB_reads)
++#Build the local BLAST database, one for all reads--------------------------------------------------------------------------
++#makeblastdb takes the reads from a pipe, one input file after the other. The reads do not have to be divided between several databases for a
++#search to use several CPUs: each blastn of a search gets a range of the reads (bdb_ranges)
++
++        mkdir $directory_DB_PB.$output_path_test."1a";
++        my $DB_direc_tmp = $directory_DB_PB.$output_path_test."1a".$output_path_test."1a";
++        my $DB_output_tmp = $directory_DB_PB.$output_path_test."DB_1a_tmp_file.txt";
++        #If makeblastdb stops, go on to the message below
++        local $SIG{PIPE} = sub {};
++        open(OUTPUT_DB_PB1, "|-", "makeblastdb -in - -title PB_reads -dbtype nucl -out ".$DB_direc_tmp." > ".$DB_output_tmp) or die "\nCan't start makeblastdb, $!\n";
++
++        #The last number of a read id was the folder of its file. The reads are now in the BLAST database only; the ids stay the same
++        my $count_files_in_folder = '0';
++        my $subfolder_name = '1';
++        my $selected_read_length_tmp = '0';
++
++        foreach my $PB_reads_tmp (sort keys %PB_reads)
+         {
+-            my $pid_PB;
+-            if ($file_count > 1)
+-            {
+-                $pid_PB = $pm_PB->start and next;
+-            }
+-       srand();     
++            last if ($lenght_by_file ne "" && $selected_read_length_tmp > $lenght_by_file);
++            die "\nCan't read zip files, please decompress: $PB_reads_tmp\n" if (substr($PB_reads_tmp, -3) eq "zip");
+             my $check_zip_long = substr $PB_reads_tmp, -2;
+             my $check_zip_long2 = substr $PB_reads_tmp, -3;
+             my $firstLine_long;
+@@ -3051,7 +2626,6 @@
+ 
+             my $read_count_tmp = '0';
+             my $total_read_length_tmp = '0';
+-            my $selected_read_length_tmp = '0';
+             my $max_read_length_tmp = '0';
+             my $min_read_length_tmp = '0';
+             my $removed_reads_min_tmp = '0';
+@@ -3115,13 +2689,6 @@
+                 open($FILE_LONG, $PB_reads_tmp) or die "\n\nCan't open long reads file $PB_reads_tmp, $!\n";
+             }
+ 
+-            my $directory_tmp = $output_path."tmp_sequences_PB".$output_path_test.$PB_reads{$PB_reads_tmp};
+-            mkdir $directory_tmp;
+-            my $directory_DB_tmp = $directory_DB_PB.$output_path_test.$PB_reads{$PB_reads_tmp}.$output_path_test;
+-            mkdir $directory_DB_tmp;
+-            
+-            my $output_file_DB_tmp = $directory_DB_PB.$output_path_test.$PB_reads{$PB_reads_tmp}.".fasta";
+-            open(OUTPUT_DB_PB1, ">" .$output_file_DB_tmp) or die "\nCan't open file $output_file_DB_tmp, $!\n";
+             
+             my $ww = '1';
+             my $fail_or_pass = "";
+@@ -3131,10 +2698,6 @@
+             my $removed_check = "";
+             my %hash_PB_reads_kmer_tmp;
+             undef %hash_PB_reads_kmer_tmp;
+-            my $count_files_in_folder = '0';
+-            my $subfolder_name = '1';
+-            my $directory_DB_sub_tmp = $output_path."tmp_sequences_PB".$output_path_test.$PB_reads{$PB_reads_tmp}.$output_path_test.$subfolder_name;
+-            mkdir $directory_DB_sub_tmp;
+   
+ FILE_LONG_PB:while (my $line = <$FILE_LONG>)
+             {
+@@ -3178,10 +2741,10 @@
+                     my $pos_tmp = '0';
+                     $long_id_PB++;
+                     
+-                    $id_tmpi = $PB_reads{$PB_reads_tmp}.$long_id_PB;
++                    $id_tmpi = "1a".$long_id_PB;
+                     if ($keep_read_ids eq "yes")
+                     {
+-                        $id_tmpi = $PB_reads{$PB_reads_tmp}.$id_read;
++                        $id_tmpi = "1a".$id_read;
+                     }
+                     my $length_tmp = length($line);   
+                     $total_read_length_tmp += $length_tmp;
+@@ -3212,17 +2775,8 @@
+                         {
+                             $count_files_in_folder = '1';
+                             $subfolder_name++;
+-                            $directory_DB_sub_tmp = $output_path."tmp_sequences_PB".$output_path_test.$PB_reads{$PB_reads_tmp}.$output_path_test.$subfolder_name;
+-                            mkdir $directory_DB_sub_tmp;
+                         }
+                         $id_tmpi .= "a".$subfolder_name;
+-                        my $output_file_PB1  = $directory_tmp.$output_path_test.$subfolder_name.$output_path_test."sequence_tmp_PB_".$id_tmpi.".fasta";
+-                        unless (-e $output_file_PB1)
+-                        {
+-                            open(OUTPUT_LONG_PB1, ">" .$output_file_PB1) or die "\nCan't open file $output_file_PB1, $!\n";
+-                            print OUTPUT_LONG_PB1 $line;
+-                            close OUTPUT_LONG_PB1;
+-                        }
+                         print OUTPUT_DB_PB1 ">".$id_tmpi."\n";
+                         print OUTPUT_DB_PB1 $line."\n";
+                         $removed_check = "";
+@@ -3256,46 +2810,26 @@
+             }
+             
+             close $FILE_LONG;
+-            close OUTPUT_DB_PB1;
+-            
+-            my $DB_direc_tmp = $directory_DB_tmp.$PB_reads{$PB_reads_tmp};
+-            my $DB_output_tmp = $directory_DB_PB.$output_path_test."DB_".$PB_reads{$PB_reads_tmp}."_tmp_file.txt";    
+-            my $command_make_DB = "makeblastdb -in ".$output_file_DB_tmp." -dbtype nucl -out ".$DB_direc_tmp." > ".$DB_output_tmp."";
+-            system($command_make_DB);
+-                      
+-            my %hash_tmp;
+-            undef %hash_tmp;
+-            if ($file_count > 1)
+-            {
+-                $hash_tmp{'1'} = $DB_direc_tmp;
+-                $hash_tmp{'2'} = $read_count_tmp;
+-                $hash_tmp{'3'} = $DB_output_tmp;
+-                $hash_tmp{'4'} = $total_read_length_tmp;
+-                $hash_tmp{'5'} = $min_read_length_tmp;
+-                $hash_tmp{'6'} = $max_read_length_tmp;
+-                $hash_tmp{'7'} = $removed_reads_min_tmp;
+-                $hash_tmp{'8'} = $removed_reads_total_length_tmp;
+-                $hash_tmp{'9'} = [@read_lengths_tmp];
+-                $hash_tmp{'10'} = $been_reduced;   # propagate read-reduction flag to the parent
+-                $pm_PB->finish(0, \%hash_tmp);
++
++            $read_count_PB += $read_count_tmp;
++            $total_read_length_PB += $total_read_length_tmp;
++            if ($max_read_length_tmp > $max_read_length_PB)
++            {
++                $max_read_length_PB = $max_read_length_tmp;
+             }
+-            else
++            if ($min_read_length_PB eq '0' || ($read_count_tmp > 0 && $min_read_length_tmp < $min_read_length_PB))
+             {
+-                $ret_data_PB{'1'} = $DB_direc_tmp;
+-                $ret_data2_PB{'1'} = $DB_output_tmp;
+-                $read_count_PB += $read_count_tmp;
+-                $total_read_length_PB += $total_read_length_tmp;
+                 $min_read_length_PB = $min_read_length_tmp;
+-                $max_read_length_PB = $max_read_length_tmp;
+-                $removed_reads_min_PB = $removed_reads_min_tmp;
+-                $removed_reads_total_length_PB = $removed_reads_total_length_tmp;
+-                @read_lengths_PB = (@read_lengths_PB, @read_lengths_tmp);
+             }
++            $removed_reads_min_PB += $removed_reads_min_tmp;
++            $removed_reads_total_length_PB += $removed_reads_total_length_tmp;
++            push @read_lengths_PB, @read_lengths_tmp;
+         }
+-        if ($file_count > 1)
+-        {
+-            $pm_PB->wait_all_children;
+-        }
++
++        close(OUTPUT_DB_PB1) or die "\nmakeblastdb failed, see its message above and in ".$DB_output_tmp."\n";
++        unlink $streamed_file_PB if ($streamed_file_PB ne "");
++        $ret_data_PB{'1'} = $DB_direc_tmp;
++        $ret_data2_PB{'1'} = $DB_output_tmp;
+     }
+     print "...OK\n\n";
+     if ($stream_message_PB ne "")
+@@ -3508,9 +3042,23 @@
+ mce_child
+ {
+     local $SIG{__WARN__} = sub {};
+-    while ( my ($cmd, @args) = $chnl->recv ) {
++    while ( my ($cmd, $input) = $chnl->recv ) {
+         local ($?, $!);
+-        system($cmd, @args);
++        if (!defined($input)) {
++            system($cmd);
++        }
++        elsif (open(my $pipe, "|-", "exec 3<&0; ".$cmd)) {
++            #The command takes $input, a read, from its file descriptor 3: nothing is written to disk. The shell gives no standard
++            #input to a command that it runs in the background (&), so the command itself has to ask for it: "<&3 &"
++            local $SIG{PIPE} = 'IGNORE';
++            #On Linux, 1031 (F_SETPIPE_SZ) sets the size of the pipe, 64 kB by default: a longer read is then not waited for
++            fcntl($pipe, 1031, length($input)) if (length($input) > 65536);
++            print $pipe $input;
++            close $pipe;
++        }
++        else {
++            $? = -1;
++        }
+         $chnl->send2($?, $!);
+     }
+ };
+@@ -3806,6 +3354,19 @@
+ select(STDOUT); # default
+ $| = 1;
+ 
++#The reads are taken from the database that blastn searches. Each search has as many blastn at the same time as the unchanged program makes
++#databases with this number of threads
++if (keys %ret_data_NP > 0)
++{
++    $bdb_NP = bdb_open(sort values %ret_data_NP);
++    %ret_data_NP = bdb_ranges($bdb_NP, $maxProcs_tmp, $TMP_directory."reads_NP_".$project."_", %ret_data_NP);
++}
++if (keys %ret_data_PB > 0)
++{
++    $bdb_PB = bdb_open(sort values %ret_data_PB);
++    %ret_data_PB = bdb_ranges($bdb_PB, $maxProcs_tmp, $TMP_directory."reads_PB_".$project."_", %ret_data_PB);
++}
++
+ print "\nPrepare seeds...\n";
+ print OUTPUT4 "\nPrepare seeds...\n";
+ 
+@@ -3833,12 +3394,12 @@
+ # with both, the Nanopore reads are used as before.
+ my $seed_reads_tag = "NP";
+ my $seed_reads_DB_ref = \%ret_data_NP;
+-my $seed_reads_directory = $tmp_sequences_directory_NP;
++my $seed_reads_bdb = $bdb_NP;
+ if ($NP_reads eq "" && $input_reads_DB_folder_NP eq "" && ($PB_reads ne "" || $input_reads_DB_folder_PB ne ""))
+ {
+     $seed_reads_tag = "PB";
+     $seed_reads_DB_ref = \%ret_data_PB;
+-    $seed_reads_directory = $tmp_sequences_directory_PB;
++    $seed_reads_bdb = $bdb_PB;
+ }
+ 
+ if ($seed_input0 ne "")
+@@ -4025,7 +3586,6 @@
+     }
+     my $seed_input_read = "";
+     my $seed_read_id_tmp = "";
+-    my $seed_input_file = "";
+     # Where the seed matched inside the raw read (subject coords of the seed blast). Kept so the
+     # seed-read-vs-raw-assembly check below can cut the region around the seed out of the read.
+     my $seed_read_pos_start_tmp = '0';
+@@ -4235,11 +3795,7 @@
+                     if ($accuracy_tmp > 70 && (($alignment_length > $longest_coverage+50 && ($accuracy_tmp > $highest_accuracy-2 || $alignment_length > 2*$longest_coverage))
+                         || ($accuracy_tmp > $highest_accuracy+1 && $alignment_length > $longest_coverage*0.95) || $type eq "mito_plant"))
+                     {
+-                        my @split_tmp = split /a/, $id_tmp;
+-                        my $output_file_NP1  = $seed_reads_directory.$output_path_test.$split_tmp[0]."a".$output_path_test.$split_tmp[2].$output_path_test."sequence_tmp_".$seed_reads_tag."_".$id_tmp.".fasta";
+-                        open(OUTPUT_LONG_NP4, $output_file_NP1) or die "\nCan't open file $output_file_NP1, $!\n";
+-                        my $seed_input_read_tmp = <OUTPUT_LONG_NP4>;
+-                        close OUTPUT_LONG_NP4;
++                        my $seed_input_read_tmp = bdb_read($seed_reads_bdb, $id_tmp) or die "\nRead $id_tmp is not in the BLAST databases\n";
+                         # A plant mito start read is used whole. A foldback read (one molecule read on both strands
+                         # in a row, its second half the reverse complement of the first) starts every seed on it from
+                         # the same place, so only one half is used (the one with the best seed hit).
+@@ -4305,7 +3861,6 @@
+                                     $seed_input_read = $seed_input_read_tmp2;
+                                 }
+                                 
+-                                $seed_input_file = $output_file_NP1;
+                                 $seed_read_id_tmp = $id_tmp;
+                                 $seed_read_pos_start_tmp = $read_pos_start_tmp;
+                                 $seed_read_pos_end_tmp = $read_pos_end_tmp;
+@@ -4331,7 +3886,7 @@
+         # a contaminant close to one of the reference species would win. The reads decide
+         # instead (see seed_panel_vote), and the winner's hit goes through the code above.
+         $seed_panel_voted = "yes";
+-        my $vote_file_tmp = seed_panel_vote(\%seed_panel_hits, $seed_reads_DB_ref, $TMP_directory, $seed_reads_directory, $output_path_test, $id_tmp, ($type eq "chloro" ? "yes" : ($type eq "mito_plant" ? "mito_plant" : "")), $seed_reads_tag,
++        my $vote_file_tmp = seed_panel_vote(\%seed_panel_hits, $seed_reads_DB_ref, $TMP_directory, $seed_reads_bdb, $id_tmp, ($type eq "chloro" ? "yes" : ($type eq "mito_plant" ? "mito_plant" : "")), $seed_reads_tag,
+             \%mito_plant_vote_window, ($type eq "mito_plant" && exists($mito_plant_nonmito_windows{$id_tmp}) ? $mito_plant_nonmito_windows{$id_tmp} : undef));
+         if ($vote_file_tmp ne "")
+         {
+@@ -4376,7 +3931,7 @@
+         # capped at its terminal 20 kb, and measure the coverage bar against the length of what is
+         # really sent to blastn. Taking the bar from the untruncated seed while querying only the
+         # last 20 kb made the test unsatisfiable - and this whole check dead - for seeds over 40 kb.
+-        # ($seed_input_file is the full raw read, not the trimmed seed, so it cannot be used here.)
++        # (The read in the database is the full raw read, not the trimmed seed, so it cannot be used here.)
+         my $seed_chloro_input_tmp = $seed_input_read;
+         if (length($seed_input_read) > 20000)
+         {
+@@ -4523,12 +4078,7 @@
+         {
+             $ras_min_identity = $seed_read_assembly_id_R10;
+         }
+-        my $ras_seq = "";
+-        if (open(my $RAS_R, "<", $seed_input_file))
+-        {
+-            while (my $ras_l = <$RAS_R>) { next if $ras_l =~ /^>/; $ras_seq .= $ras_l; }
+-            close $RAS_R;
+-        }
++        my $ras_seq = bdb_read($seed_reads_bdb, $seed_read_id_tmp) || "";
+         $ras_seq =~ s/\s+//g;
+         # Original blast coordinates of the seed inside the untrimmed read, so this is independent
+         # of the trimming and the reverse complementing done to build $seed_input_read.
+@@ -4578,11 +4128,7 @@
+                     foreach my $accuracy_tmp (sort {$b <=> $a} keys %{$backup_reads{$alignment_length_tmp}})
+                     {
+                         my ($id_tmp, $read_pos_start_tmp, $read_pos_end_tmp) = split /_/, $backup_reads{$alignment_length_tmp}{$accuracy_tmp};
+-                        my @split_tmp = split /a/, $id_tmp;
+-                        my $output_file_NP1  = $seed_reads_directory.$output_path_test.$split_tmp[0]."a".$output_path_test.$split_tmp[2].$output_path_test."sequence_tmp_".$seed_reads_tag."_".$id_tmp.".fasta";
+-                        open(OUTPUT_LONG_NP4, $output_file_NP1) or die "\nCan't open file $output_file_NP1, $!\n";
+-                        my $seed_input_read_tmp = <OUTPUT_LONG_NP4>;
+-                        close OUTPUT_LONG_NP4;
++                        my $seed_input_read_tmp = bdb_read($seed_reads_bdb, $id_tmp) or die "\nRead $id_tmp is not in the BLAST databases\n";
+                         # A plant mito start read is used whole. A foldback read (one molecule read on both strands
+                         # in a row, its second half the reverse complement of the first) starts every seed on it from
+                         # the same place, so only one half is used (the one with the best seed hit).
+@@ -4611,7 +4157,6 @@
+                             $seed_input_read = $seed_input_read_tmp2;
+                         }
+ 
+-                        $seed_input_file = $output_file_NP1;
+                         $seed_read_id_tmp = $id_tmp;
+                         $seed_read_pos_start_tmp = $read_pos_start_tmp;
+                         $seed_read_pos_end_tmp = $read_pos_end_tmp;
+@@ -4640,12 +4185,7 @@
+ 
+     if ($type eq "mito_plant" && $mito_plant_db ne "" && $seed_panel_voted eq "")
+     {
+-        my $pm_seed_seq = "";
+-        if (open(my $PM_SR, "<", $seed_input_file))
+-        {
+-            while (my $pm_l = <$PM_SR>) { next if $pm_l =~ /^>/; $pm_seed_seq .= $pm_l; }
+-            close $PM_SR;
+-        }
++        my $pm_seed_seq = bdb_read($seed_reads_bdb, $seed_read_id_tmp) || "";
+         $pm_seed_seq =~ s/\s+//g;
+         if (length($pm_seed_seq) > 5000)
+         {
+@@ -4697,11 +4237,7 @@
+                     foreach my $accuracy_tmp (sort {$b <=> $a} keys %{$backup_reads{$alignment_length_tmp}})
+                     {
+                         my ($id_tmp, $read_pos_start_tmp, $read_pos_end_tmp) = split /_/, $backup_reads{$alignment_length_tmp}{$accuracy_tmp};
+-                        my @split_tmp = split /a/, $id_tmp;
+-                        my $output_file_NP1  = $seed_reads_directory.$output_path_test.$split_tmp[0]."a".$output_path_test.$split_tmp[2].$output_path_test."sequence_tmp_".$seed_reads_tag."_".$id_tmp.".fasta";
+-                        open(OUTPUT_LONG_NP4, $output_file_NP1) or die "\nCan't open file $output_file_NP1, $!\n";
+-                        my $seed_input_read_tmp = <OUTPUT_LONG_NP4>;
+-                        close OUTPUT_LONG_NP4;
++                        my $seed_input_read_tmp = bdb_read($seed_reads_bdb, $id_tmp) or die "\nRead $id_tmp is not in the BLAST databases\n";
+                         # A plant mito start read is used whole. A foldback read (one molecule read on both strands
+                         # in a row, its second half the reverse complement of the first) starts every seed on it from
+                         # the same place, so only one half is used (the one with the best seed hit).
+@@ -4730,7 +4266,6 @@
+                             $seed_input_read = $seed_input_read_tmp2;
+                         }
+ 
+-                        $seed_input_file = $output_file_NP1;
+                         $seed_read_id_tmp = $id_tmp;
+                         $seed_read_pos_start_tmp = $read_pos_start_tmp;
+                         $seed_read_pos_end_tmp = $read_pos_end_tmp;
+@@ -5289,12 +4824,6 @@
+                     }
+                 }
+                 
+-                foreach my $del_file_tmp (keys %delete_input_files)
+-                {
+-                    # Reads were capped and the depth isn't checked yet: a depth restart may still need the unzipped copy
+-                    next if (exists($kept_unzipped_reads{$del_file_tmp}) && $been_reduced ne "" && $restart_check eq "");
+-                    unlink  $del_file_tmp;
+-                }
+                 
+                 foreach my $hash_tmp (@QUALITY_HASH)
+                 {
+@@ -5690,11 +5219,7 @@
+                                             {}
+                                             else
+                                             {
+-                                                my @split_tmp = split /a/, $id_tmp;
+-                                                my $output_file_PB1  = $tmp_sequences_directory_PB.$output_path_test.$split_tmp[0]."a".$output_path_test.$split_tmp[2].$output_path_test."sequence_tmp_PB_".$id_tmp.".fasta";
+-                                                open(OUTPUT_LONG_PB4, $output_file_PB1) or die "\nCan't open file $output_file_PB1, $!\n";
+-                                                my $firstLine = <OUTPUT_LONG_PB4>;
+-                                                close OUTPUT_LONG_PB4;
++                                                my $firstLine = bdb_read($bdb_PB, $id_tmp) or die "\nRead $id_tmp is not in the BLAST databases\n";
+                                                 $hash_PB_reads_tmp{$id_tmp} = $firstLine;
+                                             }
+                                         }
+@@ -5777,11 +5302,7 @@
+                         my $length_tmp2 = $match_back_tmp{$id_tmp};
+                         if (!exists($hash_PB_reads_tmp{$id_tmp}))
+                         {
+-                            my @split_tmp = split /a/, $id_tmp;
+-                            my $read_file_tmp = $tmp_sequences_directory_PB.$output_path_test.$split_tmp[0]."a".$output_path_test.$split_tmp[2].$output_path_test."sequence_tmp_PB_".$id_tmp.".fasta";
+-                            open(CAP_READ_PB, $read_file_tmp) or die "\nCan't open file $read_file_tmp, $!\n";
+-                            my $firstLine = <CAP_READ_PB>;
+-                            close CAP_READ_PB;
++                            my $firstLine = bdb_read($bdb_PB, $id_tmp) or die "\nRead $id_tmp is not in the BLAST databases\n";
+                             $hash_PB_reads_tmp{$id_tmp} = $firstLine;
+                             if ($length_tmp2 < 100)
+                             {
+@@ -6211,11 +5732,7 @@
+ 					{}
+ 					else
+ 					{
+-						my @split_tmp = split /a/, $id_tmp2;
+-						my $output_file_PB1  = $tmp_sequences_directory_PB.$output_path_test.$split_tmp[0]."a".$output_path_test.$split_tmp[2].$output_path_test."sequence_tmp_PB_".$id_tmp2.".fasta";
+-						open(OUTPUT_LONG_PB4, $output_file_PB1) or die "\nCan't open file $output_file_PB1, $!\n";
+-						my $firstLine = <OUTPUT_LONG_PB4>;
+-						close OUTPUT_LONG_PB4;
++						my $firstLine = bdb_read($bdb_PB, $id_tmp2) or die "\nRead $id_tmp2 is not in the BLAST databases\n";
+ 						$hash_PB_reads_tmp{$id_tmp2} = $firstLine;
+ 						if ($length_tmp < 100)
+ 						{
+@@ -6239,29 +5756,14 @@
+                     my $double_match_tmp = "";                    
+ DOUBLE_MATCH_PB1:                   
+                     my $reverse_check = "";
+-                    my @split_tmp = split /a/, $id_tmp2;
+-                    my $output_file1  = $tmp_sequences_directory_PB.$output_path_test.$split_tmp[0]."a".$output_path_test.$split_tmp[2].$output_path_test."sequence_tmp_PB_".$id_tmp2.".fasta";
+-                    
++                    my $blast_subject_PB = $hash_PB_reads_tmp{$id_tmp2};
++
+                     if (exists($reverse_list{$id_tmp2}) && $double_match_tmp eq "")
+                     {
+-                        $output_file1  = $tmp_sequences_directory_PB.$output_path_test.$split_tmp[0]."a".$output_path_test.$split_tmp[2].$output_path_test."sequence_tmp_PB_".$id_tmp2."_rev.fasta";
+                         $reverse_check = "_rev";
++                        $blast_subject_PB = reverse($blast_subject_PB);
++                        $blast_subject_PB =~ tr/ACTG/TGAC/;
+                     }
+-
+-                    if (exists($printed_reads_PB{$id_tmp2.$reverse_check}))
+-                    {
+-                    }
+-                    elsif (exists($reverse_list{$id_tmp2}) && $double_match_tmp eq "")
+-                    {                      
+-                        my $long_read_tmp = reverse($hash_PB_reads_tmp{$id_tmp2});
+-                        $long_read_tmp =~ tr/ACTG/TGAC/;
+-                        open(OUTPUT_LONG1, ">" .$output_file1) or die "\nCan't open file $output_file1, $!\n";
+-						OUTPUT_LONG1->autoflush(1);
+-                        #print OUTPUT_LONG1 ">".$id_tmp2."\n";
+-                        print OUTPUT_LONG1 $long_read_tmp;
+-                        close OUTPUT_LONG1;
+-                        $printed_reads_PB{$id_tmp2.$reverse_check} = undef;
+-                    }                               
+                     
+                     my $ref_part = "";
+                     my $ref_file = "";                  
+@@ -6309,19 +5811,11 @@
+                     $ref_part{$id_tmp2} = $length_tmp_final;
+                     $printed_blast{$id_tmp2} = $ref_file; 
+                 
+-                    chomp($output_file1);
+                     chomp($ref_file);
+ 
+-                    $input_files_blast{$length_tmp}{$output_file1}{$ref_file}{$length_tmp_final} = $double_match_tmp;
++                    $input_files_blast{$length_tmp}{$id_tmp2.$reverse_check}{$ref_file}{$length_tmp_final} = $double_match_tmp;
+ 					$input_length_done{$length_tmp} = undef;
+ 					
+-					if (-s $output_file1)
+-					{
+-					}
+-					else
+-					{
+-						print "the file ".$output_file1." does not exist!\n";
+-					}
+ 					if (-s $ref_file)
+ 					{
+ 					}
+@@ -6331,7 +5825,6 @@
+ 					}
+ 
+ 					# Trimmed BLAST: if read position is known from consensus calling, only BLAST new region
+-					my $blast_subject_file = $output_file1;
+ 					my $blast_query_file = $ref_file;
+ 					$blast_ref_trim_PB{$seed_id}{$id_tmp2} = 0;
+ 
+@@ -6361,14 +5854,14 @@
+ 					}
+ 					$last_blast_pos_PB{$seed_id}{$id_tmp2} = $position;
+ 
+-					my $command = "blastn -query ".$blast_query_file." -subject ".$blast_subject_file." -out ".$TMP_directory."blast_tmp_".$id."_".$y."_".$double_match_tmp."_".$id_tmp2.".txt -outfmt 5 -strand plus -culling_limit 1 &";
++					my $command = "blastn -query ".$blast_query_file." -subject - -out ".$TMP_directory."blast_tmp_".$id."_".$y."_".$double_match_tmp."_".$id_tmp2.".txt -outfmt 5 -strand plus -culling_limit 1 <&3 &";
+ 
+ 					if ($find_haps_in_seed ne "")
+ 					{
+-						$command = "blastn -query ".$blast_query_file." -subject ".$blast_subject_file." -out ".$TMP_directory."blast_tmp_".$id."_".$y."_".$double_match_tmp."_".$id_tmp2.".txt -outfmt 5 -strand plus -reward 2 -penalty -3 -evalue 1e-50 -culling_limit 1 &";
++						$command = "blastn -query ".$blast_query_file." -subject - -out ".$TMP_directory."blast_tmp_".$id."_".$y."_".$double_match_tmp."_".$id_tmp2.".txt -outfmt 5 -strand plus -reward 2 -penalty -3 -evalue 1e-50 -culling_limit 1 <&3 &";
+ 					}
+ 
+-					syscmd($command);
++					syscmd($command, $blast_subject_PB);
+ 					
+ 					$count_total_matches_tmp++;
+ 					
+@@ -7661,7 +7154,8 @@
+                 if (($y eq '1' || $sequencing_depth_PB eq "") && $restart_check eq "")
+ 				{
+ 					$sequencing_depth_PB = $count_matches_with_high_scores;
+-					if ($sequencing_depth_PB < 20 && $been_reduced ne "")
++					#A database that was given is neither removed nor built again: the run goes on with its reads
++					if ($sequencing_depth_PB < 20 && $been_reduced ne "" && $input_reads_DB_folder_PB eq "")
+ 					{
+ 						my $increase_tmp = '50';
+                         if ($sequencing_depth_PB ne '0')
+@@ -7676,7 +7170,6 @@
+ 						$PB_depth_limit_bp *= $increase_tmp if ($PB_depth_limit_bp ne "");
+ 						$sequencing_depth_PB = '50';
+ 						remove_dir($directory_DB_PB);
+-						remove_dir($tmp_sequences_directory_PB);
+ 						sleep(10);
+ 						# Shut the MCE worker + channel down before restarting (see NP restart above):
+ 						# the DB-building fork on re-run must not inherit a live MCE::Child.
+@@ -7689,7 +7182,8 @@
+ 					# a mito_plant run: the mito step reuses these reads, at a far lower depth.
+ 					my $PB_loaded_bp_tmp = $total_read_length_PB-$removed_reads_total_length_PB;
+ 					my $PB_depth_estimate_tmp = $count_matches_with_high_scores/$PB_cap_fraction_round;
+-					if ($PB_target_depth ne "" && $full_dataset_PB eq "" && $PB_depth_restart_done eq "" && !($type0 eq "mito_plant" && $type eq "chloro")
++					#A database that was given is neither removed nor built again: the run goes on with its reads
++					if ($PB_target_depth ne "" && $full_dataset_PB eq "" && $PB_depth_restart_done eq "" && $input_reads_DB_folder_PB eq "" && !($type0 eq "mito_plant" && $type eq "chloro")
+ 						&& $PB_depth_estimate_tmp > $PB_target_depth*1.5 && $PB_loaded_bp_tmp > 0)
+ 					{
+ 						$PB_depth_restart_done = "yes";
+@@ -7697,7 +7191,6 @@
+ 						print OUTPUT4 "\nPacBio depth about ".int($PB_depth_estimate_tmp)."x: the reads are cut to ".sprintf("%.1f", $PB_depth_limit_bp/1000000)." Mbp for about ".$PB_target_depth."x, restart\n";
+ 						print "\nPacBio depth about ".int($PB_depth_estimate_tmp)."x: the reads are cut to ".sprintf("%.1f", $PB_depth_limit_bp/1000000)." Mbp for about ".$PB_target_depth."x, restart\n";
+ 						remove_dir($directory_DB_PB);
+-						remove_dir($tmp_sequences_directory_PB);
+ 						sleep(10);
+ 						$chnl->end;
+ 						MCE::Child->waitall;
+@@ -7712,11 +7205,6 @@
+ 				elsif ($sequencing_depth_PB ne "")
+ 				{
+ 					$restart_check = "yes";
+-					foreach my $file_tmp (keys %kept_unzipped_reads)
+-					{
+-						unlink $file_tmp;
+-					}
+-					undef %kept_unzipped_reads;
+ 				}
+                 
+                 if ($count_matches_with_high_scores < 3  && $full_reset_PB eq "" && $new_contig_check eq "")
+@@ -15546,11 +15034,7 @@
+ 											{}
+ 											else
+ 											{
+-												my @split_tmp = split /a/, $id_tmp;
+-												my $output_file_NP1  = $tmp_sequences_directory_NP.$output_path_test.$split_tmp[0]."a".$output_path_test.$split_tmp[2].$output_path_test."sequence_tmp_NP_".$id_tmp.".fasta";
+-												open(OUTPUT_LONG_NP4, $output_file_NP1) or die "\nCan't open file $output_file_NP1, $!\n";
+-												my $firstLine = <OUTPUT_LONG_NP4>;
+-												close OUTPUT_LONG_NP4;
++												my $firstLine = bdb_read($bdb_NP, $id_tmp) or die "\nRead $id_tmp is not in the BLAST databases\n";
+ 												$hash_NP_reads_tmp{$id_tmp} = $firstLine;
+ 											}
+                                         }
+@@ -15631,11 +15115,7 @@
+ 						my $length_tmp2 = $match_back_tmp{$id_tmp};
+ 						if (!exists($hash_NP_reads_tmp{$id_tmp}))
+ 						{
+-							my @split_tmp = split /a/, $id_tmp;
+-							my $read_file_tmp = $tmp_sequences_directory_NP.$output_path_test.$split_tmp[0]."a".$output_path_test.$split_tmp[2].$output_path_test."sequence_tmp_NP_".$id_tmp.".fasta";
+-							open(CAP_READ_NP, $read_file_tmp) or die "\nCan't open file $read_file_tmp, $!\n";
+-							my $firstLine = <CAP_READ_NP>;
+-							close CAP_READ_NP;
++							my $firstLine = bdb_read($bdb_NP, $id_tmp) or die "\nRead $id_tmp is not in the BLAST databases\n";
+ 							$hash_NP_reads_tmp{$id_tmp} = $firstLine;
+ 							if ($length_tmp2 < 100)
+ 							{
+@@ -16037,11 +15517,7 @@
+ 					{}
+ 					else
+ 					{
+-						my @split_tmp = split /a/, $id_tmp2;
+-						my $output_file_NP1  = $tmp_sequences_directory_NP.$output_path_test.$split_tmp[0]."a".$output_path_test.$split_tmp[2].$output_path_test."sequence_tmp_NP_".$id_tmp2.".fasta";
+-						open(OUTPUT_LONG_NP4, $output_file_NP1) or die "\nCan't open file $output_file_NP1, $!\n";
+-						my $firstLine = <OUTPUT_LONG_NP4>;
+-						close OUTPUT_LONG_NP4;
++						my $firstLine = bdb_read($bdb_NP, $id_tmp2) or die "\nRead $id_tmp2 is not in the BLAST databases\n";
+ 						$hash_NP_reads_tmp{$id_tmp2} = $firstLine;
+ 						if ($length_tmp < 100)
+ 						{
+@@ -16065,29 +15541,14 @@
+                     my $double_match_tmp = "";                  
+ DOUBLE_MATCH1:                   
+                     my $reverse_check = "";
+-                    my @split_tmp = split /a/, $id_tmp2;
+-                    my $output_file1 = $tmp_sequences_directory_NP.$output_path_test.$split_tmp[0]."a".$output_path_test.$split_tmp[2].$output_path_test."sequence_tmp_NP_".$id_tmp2.".fasta";
+-                    
++                    my $blast_subject_NP = $hash_NP_reads_tmp{$id_tmp2};
++
+                     if (exists($reverse_list{$id_tmp2}) && $double_match_tmp eq "")
+                     {
+-                        $output_file1  = $tmp_sequences_directory_NP.$output_path_test.$split_tmp[0]."a".$output_path_test.$split_tmp[2].$output_path_test."sequence_tmp_NP_".$id_tmp2."_rev.fasta";
+                         $reverse_check = "_rev";
++                        $blast_subject_NP = reverse($blast_subject_NP);
++                        $blast_subject_NP =~ tr/ACTG/TGAC/;
+                     }
+-
+-                    if (exists($printed_reads_NP{$id_tmp2.$reverse_check}))
+-                    {
+-                    }
+-                    elsif (exists($reverse_list{$id_tmp2}) && $double_match_tmp eq "")
+-                    {                      
+-                        my $long_read_tmp = reverse($hash_NP_reads_tmp{$id_tmp2});
+-                        $long_read_tmp =~ tr/ACTG/TGAC/;
+-                        open(OUTPUT_LONG1, ">" .$output_file1) or die "\nCan't open file $output_file1, $!\n";
+-						OUTPUT_LONG1->autoflush(1);
+-                        #print OUTPUT_LONG1 ">".$id_tmp2."\n";
+-                        print OUTPUT_LONG1 $long_read_tmp;
+-                        close OUTPUT_LONG1;
+-                        $printed_reads_NP{$id_tmp2.$reverse_check} = undef;
+-                    }                               
+                     
+                     my $ref_part = "";
+                     my $ref_file = "";                  
+@@ -16135,19 +15596,11 @@
+                     $ref_part{$id_tmp2} = $length_tmp_final;
+                     $printed_blast{$id_tmp2} = $ref_file; 
+                 
+-                    chomp($output_file1);
+                     chomp($ref_file);
+ 										
+-					$input_files_blast{$length_tmp}{$output_file1}{$ref_file}{$length_tmp_final} = $double_match_tmp;
++					$input_files_blast{$length_tmp}{$id_tmp2.$reverse_check}{$ref_file}{$length_tmp_final} = $double_match_tmp;
+ 					$input_length_done{$length_tmp} = undef;
+ 					
+-					if (-s $output_file1)
+-					{
+-					}
+-					else
+-					{
+-						print "the file ".$output_file1." does not exist!\n";
+-					}
+ 					if (-s $ref_file)
+ 					{
+ 					}
+@@ -16157,7 +15610,6 @@
+ 					}
+ 					
+ 					# Trimmed BLAST: if read position is known from consensus calling, only BLAST new region
+-					my $blast_subject_file_NP = $output_file1;
+ 					my $blast_query_file_NP = $ref_file;
+ 					$blast_ref_trim_NP{$seed_id}{$id_tmp2} = 0;
+ 
+@@ -16192,22 +15644,22 @@
+ 					}
+ 					$last_blast_pos_NP{$seed_id}{$id_tmp2} = $position;
+ 
+-					my $command = "blastn -query ".$blast_query_file_NP." -subject ".$blast_subject_file_NP." -out ".$TMP_directory."blast_tmp_".$id."_".$y."_".$double_match_tmp."_".$id_tmp2.".txt -outfmt 5 -evalue 0.05 -word_size 28 -xdrop_ungap 30 -xdrop_gap 50 -xdrop_gap_final 150 -strand plus -culling_limit 1 -max_hsps 1 &";
++					my $command = "blastn -query ".$blast_query_file_NP." -subject - -out ".$TMP_directory."blast_tmp_".$id."_".$y."_".$double_match_tmp."_".$id_tmp2.".txt -outfmt 5 -evalue 0.05 -word_size 28 -xdrop_ungap 30 -xdrop_gap 50 -xdrop_gap_final 150 -strand plus -culling_limit 1 -max_hsps 1 <&3 &";
+ 					#my $command = "blastn -task dc-megablast -query ".$ref_file." -subject ".$output_file1." -out ".$output_path."blast_tmp_".$id."_".$y."_".$double_match_tmp."_".$id_tmp2.".txt -outfmt 5 -strand plus -evalue 1e-50 -culling_limit 1 &";
+ 					if ($discontiguous_blast eq "yes")
+ 					{
+-						$command = "blastn -task dc-megablast -query ".$ref_file." -subject ".$output_file1." -out ".$TMP_directory."blast_tmp_".$id."_".$y."_".$double_match_tmp."_".$id_tmp2.".txt -outfmt 5 -strand plus -culling_limit 1 &";
++						$command = "blastn -task dc-megablast -query ".$ref_file." -subject - -out ".$TMP_directory."blast_tmp_".$id."_".$y."_".$double_match_tmp."_".$id_tmp2.".txt -outfmt 5 -strand plus -culling_limit 1 <&3 &";
+ 					}
+ 					elsif ($find_haps_in_seed ne "")
+ 					{
+-						$command = "blastn -query ".$ref_file." -subject ".$output_file1." -out ".$TMP_directory."blast_tmp_".$id."_".$y."_".$double_match_tmp."_".$id_tmp2.".txt -outfmt 5 -strand plus -reward 2 -penalty -3 -evalue 1e-50 -culling_limit 1 &";
++						$command = "blastn -query ".$ref_file." -subject - -out ".$TMP_directory."blast_tmp_".$id."_".$y."_".$double_match_tmp."_".$id_tmp2.".txt -outfmt 5 -strand plus -reward 2 -penalty -3 -evalue 1e-50 -culling_limit 1 <&3 &";
+ 					}
+ 
+ 					#my $command = sprintf("blastn -query %s -subject %s -out blast_tmp_".$id_tmp.".txt -outfmt 10 -gapextend 1 -gapopen 2", $output_file1, $ref_file);
+ 					#my $command = "blastn -query ".$output_file1." -subject ".$ref_file." -out blast_tmp_".$id_tmp.$double_match_tmp.".txt -outfmt 10 -gapextend 1 -gapopen 2 -best_hit_score_edge 0.03 -best_hit_overhang 0.4 -evalue 1e-50";
+ 					#my $command2 = 'cp sequence_tmp.fasta sequence_tmp_THIS_WORKS.fasta';
+ 					#my $system_result = qx/$command2/;
+-					syscmd($command);
++					syscmd($command, $blast_subject_NP);
+ 					
+ 					$count_total_matches_tmp++;
+               
+@@ -18059,7 +17511,8 @@
+                 if (($y eq '1' || $sequencing_depth_NP eq "") && $restart_check eq "")
+ 				{
+ 					$sequencing_depth_NP = $count_matches_with_high_scores;
+-					if ($sequencing_depth_NP < 20 && $been_reduced ne "")
++					#A database that was given is neither removed nor built again: the run goes on with its reads
++					if ($sequencing_depth_NP < 20 && $been_reduced ne "" && $input_reads_DB_folder_NP eq "")
+ 					{
+ 						my $increase_tmp = '50';
+                         if ($sequencing_depth_NP ne '0')
+@@ -18074,7 +17527,6 @@
+ 						$mito_limit *= $increase_tmp;
+ 						$sequencing_depth_NP = '50';
+ 						remove_dir($directory_DB_NP);
+-						remove_dir($tmp_sequences_directory_NP);
+ 						sleep(10);
+ 						# Shut the MCE worker + channel down before restarting: RESTART jumps back
+ 						# above where they are (re)spawned, and the DB-building fork must NOT inherit
+@@ -18093,12 +17545,6 @@
+ 				elsif ($sequencing_depth_NP ne "")
+ 				{
+ 					$restart_check = "yes";
+-					# No depth restart from here on: the unzipped reads kept for it can go
+-					foreach my $file_tmp (keys %kept_unzipped_reads)
+-					{
+-						unlink $file_tmp;
+-					}
+-					undef %kept_unzipped_reads;
+ 				}
+                 
+ 				if ($count_matches_with_high_scores < 5  && $full_reset_NP eq "" && $new_contig_check eq "")
+@@ -31122,9 +30568,9 @@
+ 	# $window_store_ref (optional): gets the winner's compared stretch (read id -> sequence). $nonmito_ref (optional,
+ 	# mito_plant): start reads of this gene whose contig was not of plant-mitochondrial origin (read id -> stretch);
+ 	# their origin is left out.
+-	my ($hits_ref, $db_ref, $tmp_dir, $seq_dir, $sep, $id, $by_origin, $read_tag, $window_store_ref, $nonmito_ref) = @_;
++	my ($hits_ref, $db_ref, $tmp_dir, $bdb, $id, $by_origin, $read_tag, $window_store_ref, $nonmito_ref) = @_;
+ 	$by_origin = "" unless (defined($by_origin));
+-	# NP or PB: the reads the candidates come from (file names sequence_tmp_NP_/sequence_tmp_PB_)
++	# NP or PB: the reads the candidates come from
+ 	$read_tag = "NP" unless (defined($read_tag) && $read_tag ne "");
+ 	my %read_best;
+ 	my %score_best;
+@@ -31167,7 +30613,7 @@
+ 	# ($by_origin "mito_plant") is counted by origin as well, without that check.
+ 	if ($by_origin eq "yes")
+ 	{
+-		my ($mito_gene_ref, $mito_checked) = candidate_mito_genes(\@cand_order, $tmp_dir, $seq_dir, $sep, $id, $read_tag);
++		my ($mito_gene_ref, $mito_checked) = candidate_mito_genes(\@cand_order, $tmp_dir, $bdb, $id, $read_tag);
+ 		my @mito_reads_tmp = grep { exists($mito_gene_ref->{$_}) } @cand_order;
+ 		if ($mito_checked ne "yes")
+ 		{
+@@ -31190,12 +30636,7 @@
+ 	foreach my $read_tmp (@cand_order)
+ 	{
+ 		last if (@cands >= $max_cands);
+-		my @split_tmp = split /a/, $read_tmp;
+-		my $file_tmp = $seq_dir.$sep.$split_tmp[0]."a".$sep.$split_tmp[2].$sep."sequence_tmp_".$read_tag."_".$read_tmp.".fasta";
+-		next unless (-s $file_tmp);
+-		open(my $fh_tmp, "<", $file_tmp) or next;
+-		my $seq_tmp = <$fh_tmp>;
+-		close $fh_tmp;
++		my $seq_tmp = bdb_read($bdb, $read_tmp);
+ 		next unless (defined($seq_tmp));
+ 		chomp($seq_tmp);
+ 		next if (length($seq_tmp) <= 650);
+@@ -31397,7 +30838,7 @@
+ 	# a wheat test set were flagged, without them none of 286 plastid reads and 47 % of the mito reads (genes
+ 	# are sparse in plant mitogenomes, so a short mito read often has none). A hit counts from 350 bp at
+ 	# over 70 %, as for the seeds. Returns the hits and "yes", or the reason the check could not run.
+-	my ($reads_ref, $tmp_dir, $seq_dir, $sep, $id, $read_tag) = @_;
++	my ($reads_ref, $tmp_dir, $bdb, $id, $read_tag) = @_;
+ 	$read_tag = "NP" unless (defined($read_tag) && $read_tag ne "");
+ 	my %hit;
+ 	my ($genes_tmp, $count_tmp, $file_tmp) = resource_seed_fasta("mito_plant_seeds.fasta");
+@@ -31415,12 +30856,7 @@
+ 	my $reads_fasta = "";
+ 	foreach my $read_tmp (@$reads_ref)
+ 	{
+-		my @split_tmp = split /a/, $read_tmp;
+-		my $file_tmp2 = $seq_dir.$sep.$split_tmp[0]."a".$sep.$split_tmp[2].$sep."sequence_tmp_".$read_tag."_".$read_tmp.".fasta";
+-		next unless (-s $file_tmp2);
+-		open(my $fh_tmp, "<", $file_tmp2) or next;
+-		my $seq_tmp = <$fh_tmp>;
+-		close $fh_tmp;
++		my $seq_tmp = bdb_read($bdb, $read_tmp);
+ 		next unless (defined($seq_tmp));
+ 		chomp($seq_tmp);
+ 		$reads_fasta .= ">".$read_tmp."\n".$seq_tmp."\n";
+@@ -37359,10 +36795,5 @@
+ 	closedir DIR_TMP;
+ }
+ 
+-#A run that never got past the depth check still has the unzipped reads it kept for a depth restart
+-foreach my $file_tmp (keys %kept_unzipped_reads)
+-{
+-	unlink $file_tmp;
+-}
+ 
+ print "\nThank you for using NANOPlasty!\n\n";
