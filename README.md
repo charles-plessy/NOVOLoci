@@ -77,11 +77,9 @@ OR
 
 - Install BLAST
 - Install kalign
-- Install Perl modules: MCE::Child, MCE::Channel and Parallel::ForkManager
+- Install Perl modules: MCE::Child and MCE::Channel
   
   <code>cpan install MCE</code>
-  
-  <code>cpan install Parallel::ForkManager</code>
   
   <code>perl NOVOLoci1.0.pl -c config.txt</code>
 
@@ -94,13 +92,39 @@ OR
 - Make sure you take a sequence before the complex region that you target, DO NOT start in repetitive or duplicated region!
 - The format should be like a standard fasta file (first line: >Id_sequence)
 
-### 2. Create configuration file
+### 2. Index the reads (optional)
+
+NOVOLoci works on a BLAST database of the reads. It makes one by itself when you give the files with the reads in the configuration file (<code>Nanopore reads</code>, <code>PacBio reads</code>).
+You can also make the database yourself, once for all runs on these reads. For a FASTQ file:
+
+```
+mkdir my_index
+zcat reads.fastq.gz | awk 'NR%4==1 {print ">" substr($1,2)} NR%4==2' | makeblastdb -in - -dbtype nucl -title my_reads -out my_index/my_reads
+```
+
+`makeblastdb` reads FASTA, which `awk` makes here from FASTQ. For a FASTA file: `makeblastdb -in reads.fasta -dbtype nucl -title my_reads -out my_index/my_reads`
+
+Then write the path of the folder in the configuration file, and leave <code>Nanopore reads</code> (or <code>PacBio reads</code>) empty:
+
+```
+Local DB and NP reads = /path/to/my_index/
+```
+
+- Each read needs its own name, the first word of its header line.
+- Put all reads in the database: <code>Min read length</code> takes effect when NOVOLoci runs. The number of threads can also change between runs.
+- If the folder has several databases, give the path of one, without the extension of its files: <code>/path/to/my_index/my_reads</code>
+- NOVOLoci does not write in the database, so several runs can use it at the same time.
+- The database that NOVOLoci makes is of the same kind: <code>BLAST_DB_NP/&lt;project name&gt;.*</code> (<code>BLAST_DB_PB</code> for PacBio) in the output folder. Give this folder to later runs.
+- In whole-genome mode, the name of a contig begins with the number of the read that it was started from: <code>n25</code> is the 25th read of the Nanopore database, <code>p25</code> the 25th of the PacBio database.
+  This command prints the header line of the read: `blastdbcmd -db my_index/my_reads -entry all -outfmt %t | sed -n 25p`
+
+### 3. Create configuration file
 
 You can download the example file (config.txt) and adjust the settings to your liking.  
 Every parameter of the configuration file is explained below. 
 
 
-### 3. Run NOVOLoci
+### 4. Run NOVOLoci
 
 conda       : <code>novoloci -c config.txt</code>
 
@@ -182,16 +206,20 @@ TMP path              = /path/to/temporary_folder/
 
 Nanopore reads:
 -----------------------
-Nanopore reads        = Only use this when you run the dataset for the first time. 
-Local DB and NP reads = If you ran the dataset before, you can give the path of the previous output folder to reuse the database
+Nanopore reads        = The file with the reads, or a folder of such files: FASTA or FASTQ, also compressed with gzip or bzip2.
+                        NOVOLoci makes a BLAST database of them in the output folder. Leave this empty when you give a database
+Local DB and NP reads = A BLAST database of the reads, or the folder that holds it: one that you made with makeblastdb (see "Index the reads"),
+                        or the folder BLAST_DB_NP of a previous run
 Sequencing depth NP   = Give an estimation of the sequencing depth
 R10                   = If you are using R10 data, please write "yes" here
 Min read length NP    = Give the minimum read length to be used in the assembly, (default: 1000)
 
 PacBio reads:
 -----------------------
-PacBio reads          = Only use this when you run the dataset for the first time. 
-Local DB and NP reads = If you ran the dataset before, you can give the path of the previous output folder to reuse the database
+PacBio reads          = The file with the reads, or a folder of such files: FASTA or FASTQ, also compressed with gzip or bzip2.
+                        NOVOLoci makes a BLAST database of them in the output folder. Leave this empty when you give a database
+Local DB and PB reads = A BLAST database of the reads, or the folder that holds it: one that you made with makeblastdb (see "Index the reads"),
+                        or the folder BLAST_DB_PB of a previous run
 Sequencing depth PB   = 
 Min read length PB    = Give the minimum read length to be used in the assembly, (default: 500)
 

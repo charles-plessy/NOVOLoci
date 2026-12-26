@@ -43,15 +43,19 @@ TMP path              = /path/to/temporary_folder/
 
 Nanopore reads:
 -----------------------
-Nanopore reads        = Only use this when you run the dataset for the first time. 
-Local DB and NP reads = If you ran the dataset before, you can give the path of the previous output folder to reuse the database
+Nanopore reads        = The file with the reads, or a folder of such files: FASTA or FASTQ, also compressed with gzip or bzip2.
+                        NOVOLoci makes a BLAST database of them in the output folder. Leave this empty when you give a database
+Local DB and NP reads = A BLAST database of the reads, or the folder that holds it: one that you made with makeblastdb (see "Index the reads" in README.md),
+                        or the folder BLAST_DB_NP of a previous run
 Sequencing depth NP   = Give an estimation of the sequencing depth
 R10                   = If you are using R10 data, please write "yes" here
 Min read length NP    = Give the minimum read length to be used in the assembly, (default: 1000)
 
 PacBio reads:
 -----------------------
-PacBio reads          = Only use this when you run the dataset for the first time. 
-Local DB and NP reads = If you ran the dataset before, you can give the path of the previous output folder to reuse the database
+PacBio reads          = The file with the reads, or a folder of such files: FASTA or FASTQ, also compressed with gzip or bzip2.
+                        NOVOLoci makes a BLAST database of them in the output folder. Leave this empty when you give a database
+Local DB and PB reads = A BLAST database of the reads, or the folder that holds it: one that you made with makeblastdb (see "Index the reads" in README.md),
+                        or the folder BLAST_DB_PB of a previous run
 Sequencing depth PB   = 
 Min read length PB    = Give the minimum read length to be used in the assembly, (default: 500)
