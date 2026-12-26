@@ -59,7 +59,7 @@ Use full dataset      =
 CFG
 { in_image blastn -version | head -n 1; sha256sum "$WORK/program/NANOPlasty0.7.pl" "$IMAGE" | sed "s#$WORK/##"; } > "$OUT/versions.txt"
 
-echo "[$(date '+%F %T')] NANOPlasty starts"
+echo "[$(date '+%F %T')] NANOPlasty starts; its screen output: $OUT/stdout.txt"
 start=$SECONDS status=0
 cd "$RUN"
 trap ':' INT  # sent by NANOPlasty's MCE library when it is stopped

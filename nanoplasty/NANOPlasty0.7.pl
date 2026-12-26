@@ -2524,6 +2524,7 @@ if ($seed_input0 ne "")
         $line =~ tr/\r//d;
         $line =~ s/\R/\012/;
         $line =~ s/[ \t\xA0]+$//; 
+        $line =~ s/(?!^)[^\w.\-]+/_/g if ($line =~ m/^>/); #the name of the seed is used in file names and commands
         if ($si eq 0)
         {
             my $last_character = substr $line, -1;       
