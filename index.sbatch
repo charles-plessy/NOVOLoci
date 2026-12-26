@@ -16,7 +16,8 @@ FOLDER=$(dirname "$DB") NAME=$(basename "$DB")
 UNIT=${BASH_REMATCH[1]}
 [ ! -e "$FOLDER" ] || { echo "$FOLDER exists already" >&2; exit 1; }
 command -v singularity > /dev/null || ml singularity
-WORK=$(mktemp -d "/flash/$UNIT/blastdb.XXXXXX"); chmod 775 "$WORK"
+mkdir -p "/flash/$UNIT/$(whoami)"
+WORK=$(mktemp -d "/flash/$UNIT/$(whoami)/blastdb.XXXXXX"); chmod 775 "$WORK"
 trap 'cd /; rm -rf "$WORK"' EXIT
 in_image() { singularity exec --bind /bucket,/flash "$IMAGE" "$@"; }
 

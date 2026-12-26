@@ -15,7 +15,8 @@ INDEX=$1 SEED=$(realpath "$2") RESULTS=$3 IMAGE=$4 KNOWN=${5:-} CONTIG=${6:-}
 [[ $RESULTS =~ ^/bucket/([^/]+)/.+ ]] || { echo "Not a path in /bucket/UNIT/: $RESULTS" >&2; exit 1; }
 UNIT=${BASH_REMATCH[1]}
 command -v singularity > /dev/null || ml singularity
-WORK=$(mktemp -d "/flash/$UNIT/nanoplasty.XXXXXX"); chmod 775 "$WORK"
+mkdir -p "/flash/$UNIT/$(whoami)"
+WORK=$(mktemp -d "/flash/$UNIT/$(whoami)/nanoplasty.XXXXXX"); chmod 775 "$WORK"
 OUT=$WORK/nanoplasty_$SLURM_JOB_ID RUN=$WORK/run
 finish() {
   ssh deigo mkdir -p "$RESULTS" && scp -rpq "$OUT" "deigo:$RESULTS/" && echo "Results: $RESULTS/$(basename "$OUT")"
