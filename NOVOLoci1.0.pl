@@ -75,6 +75,7 @@ my $PB_reads = "";
 my $output_path = "";
 my $reverse_seed = "yes";
 my $maxProcs = '5';
+my $random_seed = "";
 my $minimum_read_length_NP = '500';
 my $minimum_read_length_PB = '500';
 my $circular = "";
@@ -317,6 +318,7 @@ undef %track_tandem_pos;
 
 #Read the config file----------------------------------------------------------------------------------------------
 
+my @arguments = @ARGV;
 GetOptions (
             "c=s" => \$config,
             ) or die "Incorrect usage!\n";
@@ -459,6 +461,11 @@ while (my $line = <CONFIG>)
                 last;
             }
         }
+    }
+    if ($line =~ m/.*Random seed\s+\=\s+(.*?)(Output path.*)*$/)
+    {
+        $random_seed = $1;
+        chomp $random_seed;
     }
     if ($line =~ m/.*Output path\s+\=\s+(.*?)(TMP path.*)*$/)
     {
@@ -641,6 +648,25 @@ if ($variance_detection eq "no")
 }
 $project =~ tr/: /__/;
 
+#Fixed random seed-------------------------------------------------------------------------------------------------
+#Perl goes through a hash in an order that changes with each start of the program, which changes the assembly. The order
+#is only fixed when these two variables are set before Perl starts, so the program starts itself once more.
+if ($random_seed eq "")
+{
+    $random_seed = '1';
+}
+elsif ($random_seed !~ m/^\d{1,9}$/)
+{
+    die "\nThe random seed should be a whole number (0 to 999999999): $random_seed\n";
+}
+my $hash_seed = sprintf("%08x", $random_seed) x 8; #all 32 bytes of the seed of Perl, the last 16 are for keys of up to 24 characters
+if ($ENV{PERL_HASH_SEED} ne $hash_seed || $ENV{PERL_PERTURB_KEYS} ne "0")
+{
+    $ENV{PERL_HASH_SEED} = $hash_seed;
+    $ENV{PERL_PERTURB_KEYS} = "0";
+    exec($^X, (map {"-I".$_} @INC), $0, @arguments) or die "\nCan't start again with the random seed, $!\n";
+}
+
 if ($output_path eq "")
 {
     die "\nPlease give an output path in the config file: $output_path, $!\n";
@@ -744,6 +770,7 @@ print "Genome size           = ".$genome_size."\n";
 print "Ploidy                = ".$ploidy."\n";
 print "Circular              = ".$circular."\n";
 print "Threads               = ".$maxProcs."\n";
+print "Random seed           = ".$random_seed."\n";
 print "Output path           = ".$output_path."\n";
 print "TMP path              = ".$TMP_directory."\n\n";
 
@@ -781,6 +808,7 @@ print OUTPUT4 "Genome size           = ".$genome_size."\n";
 print OUTPUT4 "Ploidy                = ".$ploidy."\n";
 print OUTPUT4 "Circular              = ".$circular."\n";
 print OUTPUT4 "Threads               = ".$maxProcs."\n";
+print OUTPUT4 "Random seed           = ".$random_seed."\n";
 print OUTPUT4 "Output path           = ".$output_path."\n";
 print OUTPUT4 "TMP path              = ".$TMP_directory."\n\n";
 
@@ -1300,7 +1328,7 @@ sub
 { 
     my @str = @_;
     my %hash_tmp = %{$str[5]};
-    my $pid = $str[0];
+    my $pid = $str[2]; #name of the part (1a, 2a...), the process ID would change the order of the databases
 
     # retrieve data structure from child
     if (defined($pid))
@@ -1632,7 +1660,7 @@ COUNT_LINES:
 				
 		if ($use_quality_scores_NP eq "yes")
         {
-			foreach my $NP_reads_tmp (keys %NP_reads)
+			foreach my $NP_reads_tmp (sort keys %NP_reads)
 			{
 				my $output_file16_tmp  = $output_path."QUALITY_SCORES_TMP_".$NP_reads{$NP_reads_tmp}.".txt";
 				push @QUALITY_HASH, $output_file16_tmp;
@@ -1654,7 +1682,7 @@ COUNT_LINES:
             my $pid;
             if ($file_count > 1)
             {
-                $pid = $pm->start and next;
+                $pid = $pm->start($NP_reads{$NP_reads_tmp}) and next;
             }
        srand();     
             my $check_zip_long = substr $NP_reads_tmp, -2;
@@ -1948,14 +1976,12 @@ if ($input_reads_DB_folder_NP ne "")
 {
     my $directory_DB_tmp1 = $directory_DB_NP.$output_path_test;
     opendir(DIR2, $directory_DB_tmp1) or die "Could not open $directory_DB_tmp1\n";
-    my $count_tmp = '1';
-    while (my $filename = readdir(DIR2))
+    foreach my $filename (sort readdir(DIR2))
     {
         if (-d $directory_DB_tmp1.$filename && $filename ne "." && $filename ne "..")
         {
             my $directory_DB_tmp2 = $directory_DB_tmp1.$filename.$output_path_test.$filename;
-            $ret_data_NP{$count_tmp} = $directory_DB_tmp2;
-            $count_tmp++;
+            $ret_data_NP{$filename} = $directory_DB_tmp2;
         }
     }
     closedir DIR2;
@@ -2171,7 +2197,7 @@ sub
 { 
     my @str = @_;
     my %hash_tmp = %{$str[5]};
-    my $pid_PB = $str[0];
+    my $pid_PB = $str[2]; #name of the part (1a, 2a...), the process ID would change the order of the databases
 
     # retrieve data structure from child
     if (defined($pid_PB))
@@ -2491,7 +2517,7 @@ COUNT_LINES_PB:
             my $pid_PB;
             if ($file_count > 1)
             {
-                $pid_PB = $pm_PB->start and next;
+                $pid_PB = $pm_PB->start($PB_reads{$PB_reads_tmp}) and next;
             }
        srand();     
             my $check_zip_long = substr $PB_reads_tmp, -2;
@@ -2747,14 +2773,12 @@ if ($input_reads_DB_folder_PB ne "")
 {
     my $directory_DB_tmp1 = $directory_DB_PB.$output_path_test;
     opendir(DIR_PB3, $directory_DB_tmp1) or die "Could not open $directory_DB_tmp1\n";
-    my $count_tmp = '1';
-    while (my $filename = readdir(DIR_PB3))
+    foreach my $filename (sort readdir(DIR_PB3))
     {
         if (-d $directory_DB_tmp1.$filename && $filename ne "." && $filename ne "..")
         {
             my $directory_DB_tmp2 = $directory_DB_tmp1.$filename.$output_path_test.$filename;
-            $ret_data_PB{$count_tmp} = $directory_DB_tmp2;
-            $count_tmp++;
+            $ret_data_PB{$filename} = $directory_DB_tmp2;
         }
     }
     closedir DIR_PB3;
@@ -2939,6 +2963,29 @@ if ($average_length_filtered_PB < 2000 && ($minimum_read_length_PB eq "" || $min
 		}
 	}
 }
+#Waits until a search that runs in the background has written its complete result (blastn with -outfmt 5 or 7, or next_seed.pl), so that
+#the results are read in the same order in each run. A result that is not complete after 10 minutes is not waited for again.
+my %no_result;
+sub wait_for_result {
+    my $file_tmp = shift;
+    my $waited = '0';
+    while (!exists($no_result{$file_tmp}))
+    {
+        if (-s $file_tmp && open(my $fh_tmp, "<", $file_tmp))
+        {
+            my $end_tmp = "";
+            seek($fh_tmp, -50, 2) or seek($fh_tmp, 0, 0);
+            read($fh_tmp, $end_tmp, 50);
+            close $fh_tmp;
+            return if ($end_tmp =~ m/(<\/BlastOutput>\n\n|# BLAST processed \d+ queries\n|REJECT|\n\d+\n)\z/);
+        }
+        my $pause = $waited < 1 ? 0.002 : 0.05;
+        sleep($pause);
+        $waited += $pause;
+        $no_result{$file_tmp} = undef if ($waited > 600);
+    }
+}
+
 #spin up worker early before creating big hash---------
 
 my $chnl;
@@ -3381,6 +3428,7 @@ my %ret_data_WG;
 undef %ret_data_WG;
 my %ret_data2_WG;
 undef %ret_data2_WG;
+my @seed_results;
 
 NEXT_SEED:
 
@@ -3486,6 +3534,7 @@ DIR_DB:	for my $filename (sort readdir(DIR_DB_NP))
 												my $command_SEED = "perl ".$generated_script." -a ".$sequence_tmp_file." -b ".$file_name_3." -c ".$keep_track_of_reads_number." &";
 												#print $command_SEED."\n";
 												syscmd($command_SEED);        
+												push @seed_results, $seed_directory.$output_path_test."seed_results_".$keep_track_of_reads_number.".txt";
 											}
 											else
 											{
@@ -3519,6 +3568,10 @@ DIR_DB:	for my $filename (sort readdir(DIR_DB_NP))
 									#print $found_next_WG_count." FOUND_ENOUGH\n";
 									my $files_checked_tmp = '0';
 									my $count_tmp = '0';
+									while (@seed_results > 0)
+									{
+										wait_for_result(shift @seed_results);
+									}
 CHECK_SEED_FILES:									
 									opendir(DIR_RESULTS_NP, $seed_directory) or die "Could not open $seed_directory\n";
 									for my $filename2 (sort readdir(DIR_RESULTS_NP))
@@ -5619,8 +5672,9 @@ SKIP_TO_CONFIRMED_PB:
                 }                                          
                 print {$filehandle{$seed_id2}} $total_matches_extra." LAST_1000_matches_EXTRA\n\n";
 				
-DB_RESULTS_PB:  foreach my $blast_db_results_tmp (keys %output_files_DB)
+DB_RESULTS_PB:  foreach my $blast_db_results_tmp (sort keys %output_files_DB)
                 {
+                    wait_for_result($blast_db_results_tmp);
                     if (-s $blast_db_results_tmp)
                     {
 						my $file_complete = "";
@@ -6303,11 +6357,11 @@ DOUBLE_MATCH_PB1:
 					delete $output_files_DB2{$blast_db_results_tmp};
                 }
 BLAST_RUN_PB:
-BLAST1_PB:      foreach my $length_tmp (sort {$a <=> $b} keys %input_files_blast)
+BLAST1_PB:      foreach my $length_tmp (sort {$b <=> $a} keys %input_files_blast) #in the order in which they were started
                 {    
                     my $id_tmp3 = $id_by_length{$length_tmp};
 					
-					foreach my $read_file_tmp (keys %{$input_files_blast{$length_tmp}})
+					foreach my $read_file_tmp (sort keys %{$input_files_blast{$length_tmp}})
                     {
 						foreach my $ref_file_tmp (keys %{$input_files_blast{$length_tmp}{$read_file_tmp}})
 						{
@@ -6315,6 +6369,7 @@ BLAST1_PB:      foreach my $length_tmp (sort {$a <=> $b} keys %input_files_blast
 							{	
 								my $double_match_tmp = $input_files_blast{$length_tmp}{$read_file_tmp}{$ref_file_tmp}{$length_final_tmp};              
 								my $input_BLAST  =  $TMP_directory."blast_tmp_".$id."_".$y."_".$double_match_tmp."_".$id_tmp3.".txt";
+								wait_for_result($input_BLAST);
 
 								if (-s $input_BLAST)
 								{
@@ -15093,8 +15148,9 @@ SKIP_TO_CONFIRMED_NP:
                 #my $time1b_tmp = $time1b - $time_START;
                 #print {$filehandle{$seed_id2}} $time1b_tmp." TIME1b\n";
 				
-DB_RESULTS_NP:  foreach my $blast_db_results_tmp (keys %output_files_DB)
+DB_RESULTS_NP:  foreach my $blast_db_results_tmp (sort keys %output_files_DB)
                 {
+                    wait_for_result($blast_db_results_tmp);
                     if (-s $blast_db_results_tmp)
                     {
 						my $file_complete = "";
@@ -15822,11 +15878,11 @@ DOUBLE_MATCH1:
 					delete $output_files_DB2{$blast_db_results_tmp};
                 }
 BLAST_RUN_NP:	
-BLAST1_NP:      foreach my $length_tmp (sort {$a <=> $b} keys %input_files_blast)
+BLAST1_NP:      foreach my $length_tmp (sort {$b <=> $a} keys %input_files_blast) #in the order in which they were started
                 {                
                     my $id_tmp3 = $id_by_length{$length_tmp};
                     
-                    foreach my $read_file_tmp (keys %{$input_files_blast{$length_tmp}})
+                    foreach my $read_file_tmp (sort keys %{$input_files_blast{$length_tmp}})
                     {
 						foreach my $ref_file_tmp (keys %{$input_files_blast{$length_tmp}{$read_file_tmp}})
 						{
@@ -15834,6 +15890,7 @@ BLAST1_NP:      foreach my $length_tmp (sort {$a <=> $b} keys %input_files_blast
 							{	
 								my $double_match_tmp = $input_files_blast{$length_tmp}{$read_file_tmp}{$ref_file_tmp}{$length_final_tmp};              
 								my $input_BLAST  =  $TMP_directory."blast_tmp_".$id."_".$y."_".$double_match_tmp."_".$id_tmp3.".txt";
+								wait_for_result($input_BLAST);
 
 								if (-s $input_BLAST)
 								{
@@ -30060,6 +30117,7 @@ NEXT_CONTIG: foreach my $subject_id (sort keys %files)
     }
     my $file_complete = "";
     my $file_tmp = $files{$subject_id};
+    wait_for_result($file_tmp);
     if (-e $file_tmp)
     {
         my $contig_seq = $contigs{$subject_id};

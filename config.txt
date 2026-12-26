@@ -8,6 +8,7 @@ Genome size           =
 Ploidy                = 2
 Circular              =
 Threads               = 30
+Random seed           = 
 Output path           = /path/to/output_folder/
 TMP path              = /path/to/output_folder/TMP/
 
@@ -38,6 +39,8 @@ Genome size           = Either you give the genome size (in Gbp) or you give the
 Ploidy                = Give the ploidy of the sample. If it is a very heterozygous diploid species (>2%), you can give ploidy 1
 Circular              = "yes" for when the targeted sequence is circular, make sure to give an assembly length, it will try to circularize after reaching that length
 Threads               = It is strongly adviced to use multiple cores for the assembly, give here the available cores
+Random seed           = A whole number (default: 1). Runs with the same reads, settings and random seed give the same assembly (with the same versions
+                        of Perl, BLAST+ and kalign). Another number gives a replicate, which can differ
 Output path           = /path/to/output_folder/
 TMP path              = /path/to/temporary_folder/
 
