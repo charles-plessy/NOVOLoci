@@ -1246,7 +1246,8 @@ sub bdb_seed_id
 #Divides the reads between the blastn that search them at the same time, so that a search uses several CPUs. NOVOLoci 1.0 does this when it makes
 #the databases, one for each blastn. Here it is done when a run starts: small alias files, <path>1.nal, <path>2.nal..., each give a range of the
 #reads, and the index stays in one piece. Takes and returns a list of numbers and names (as for blastn -db). As many databases as ranges, or more,
-#are returned as they are: one blastn for each
+#are returned as they are: one blastn for each. These blastn must have one thread each: with BLAST+ 2.16.0, a blastn with more threads
+#(-num_threads 2) that searches a range can hang (18 of 400 searches in a test; none with 2.12.0 or 2.17.0, none with one thread)
 sub bdb_ranges
 {
     my ($bdb, $ranges, $path, %databases) = @_;
@@ -3725,7 +3726,7 @@ NEXT_SEED_FINAL_CHECK0b:
         my $file_tmp = $TMP_directory."blast_tmp_DB_seed_".$id_tmp."_".$pid_tmp.".txt";
         # A new search for a rejected start read uses the same file names: the previous results must not be read
         unlink $file_tmp;
-        my $command_DB = "blastn -task dc-megablast -query ".$query_seed_DB." -db ".$seed_reads_DB_ref->{$pid_tmp}." -out ".$file_tmp." -outfmt 7 -num_threads 2 &";
+        my $command_DB = "blastn -task dc-megablast -query ".$query_seed_DB." -db ".$seed_reads_DB_ref->{$pid_tmp}." -out ".$file_tmp." -outfmt 7 &";
         syscmd($command_DB);             
         $output_files_DB_seed{$file_tmp} = undef;
     }
@@ -5108,7 +5109,7 @@ SKIP_TO_CONFIRMED_PB:
 					foreach my $pid_tmp (keys %ret_data_PB)
 					{
 						my $file_tmp = $TMP_directory."blast_tmp_DB_PB_".$id."_".$y."_".$pid_tmp.".txt";
-						my $command_DB = "blastn -query ".$query_file_DB." -db ".$ret_data_PB{$pid_tmp}." -out ".$file_tmp." -outfmt 7 -qcov_hsp_perc ".$query_coverage." -num_threads 2 &";
+						my $command_DB = "blastn -query ".$query_file_DB." -db ".$ret_data_PB{$pid_tmp}." -out ".$file_tmp." -outfmt 7 -qcov_hsp_perc ".$query_coverage." &";
 						syscmd($command_DB);
 						$output_files_DB{$file_tmp} = undef;
 						$output_files_DB2{$file_tmp} = undef;
@@ -17680,7 +17681,7 @@ LONGER_LAST_600_NP_BACK:
 					foreach my $pid_tmp (keys %ret_data_NP)
 					{
 						my $file_tmp = $TMP_directory."blast_tmp_DB_NP_back_".$id."_".$y."_".$pid_tmp.".txt";
-						my $command_DB = "blastn -query ".$query_file_DB." -db ".$ret_data_NP{$pid_tmp}." -out ".$file_tmp." -outfmt 7 -qcov_hsp_perc ".$query_coverage_back." -num_threads 2 &";
+						my $command_DB = "blastn -query ".$query_file_DB." -db ".$ret_data_NP{$pid_tmp}." -out ".$file_tmp." -outfmt 7 -qcov_hsp_perc ".$query_coverage_back." &";
 						syscmd($command_DB);             
 						$output_files_DB_back{$file_tmp} = undef;
 						$output_files_DB2_back{$file_tmp} = undef;
@@ -30667,7 +30668,7 @@ sub seed_panel_vote
 			my $out_tmp = $tmp_dir."seed_panel_vote_".$id."_".$pid_tmp.".txt";
 			unlink $out_tmp;
 			push @outs, $out_tmp;
-			push @commands, "blastn -task dc-megablast -query ".$cand_file." -db ".$db_ref->{$pid_tmp}." -out ".$out_tmp." -outfmt \"6 qseqid sseqid bitscore qstart qend\" -max_target_seqs 100000 -num_threads 2";
+			push @commands, "blastn -task dc-megablast -query ".$cand_file." -db ".$db_ref->{$pid_tmp}." -out ".$out_tmp." -outfmt \"6 qseqid sseqid bitscore qstart qend\" -max_target_seqs 100000";
 		}
 		syscmd(join(" & ", @commands)." & wait");
 		my %vote_best;
@@ -31520,7 +31521,7 @@ sub option_join_support
 		unlink $out_tmp;
 		push @outs, $out_tmp;
 		push @errs, $err_tmp;
-		push @commands, "blastn -query ".$query_file." -db ".$db_ref->[$i]." -out ".$out_tmp." -outfmt \"6 qseqid sseqid qstart qend sstart send\" -max_target_seqs 100000 -num_threads 2 2> ".$err_tmp;
+		push @commands, "blastn -query ".$query_file." -db ".$db_ref->[$i]." -out ".$out_tmp." -outfmt \"6 qseqid sseqid qstart qend sstart send\" -max_target_seqs 100000 2> ".$err_tmp;
 	}
 	syscmd(join(" & ", @commands)." & wait");
 	my %hsps;
@@ -31695,7 +31696,7 @@ sub start_read_depth_profile
 			my $out_tmp = $tmp_dir."start_read_depth_".$read_id."_".$pid_tmp.".txt";
 			unlink $out_tmp;
 			push @outs_tmp, $out_tmp;
-			push @commands_tmp, "blastn -query ".$query_sec_tmp." -db ".$db_ref->{$pid_tmp}." -out ".$out_tmp." -outfmt \"6 qseqid sseqid\" -qcov_hsp_perc 90 -num_threads 2";
+			push @commands_tmp, "blastn -query ".$query_sec_tmp." -db ".$db_ref->{$pid_tmp}." -out ".$out_tmp." -outfmt \"6 qseqid sseqid\" -qcov_hsp_perc 90";
 		}
 		syscmd(join(" & ", @commands_tmp)." & wait") if (@commands_tmp > 0);
 	}

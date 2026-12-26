@@ -97,6 +97,8 @@ check "another value of a setting is refused" bash -c '! env GENOME_SIZE=1 bash 
 check "an unknown step is refused" bash -c '! bash "$1/submit.sh" "$2" novoloci=0' _ "$JOBS" "$R"
 check "a missing file of reads is refused" bash -c '! env "$@" READS="$T/none" bash "$0/submit.sh" "$T/bucket/Unit/other" index' "$JOBS" "${settings[@]}"
 check "another image is refused" bash -c '! env "$@" IMAGE_SHA256=0123 bash "$0/submit.sh" "$T/bucket/Unit/other" index' "$JOBS" "${settings[@]}"
+check "a seed of less than 500 bases is refused" bash -c '! env "$@" SEED_RANGE=1-350 bash "$0/submit.sh" "$T/bucket/Unit/other" index' "$JOBS" "${settings[@]}"
+check "a range beyond the end of the seed is refused" bash -c '! env "$@" SEED_RANGE=2001-99999 bash "$0/submit.sh" "$T/bucket/Unit/other" index' "$JOBS" "${settings[@]}"
 check "a run without an index is refused" bash -c '! bash "$1/submit.sh" "$2" novoloci=1' _ "$JOBS" "$R"
 check "nothing was submitted or written then" eval '[ "$(queued)" = 6 ] && [ ! -e "$T/bucket/Unit/other" ]'
 
@@ -161,10 +163,10 @@ run_job 1007
 check "an index that is there is not made again" eval '[ "$status" = 0 ] && grep -q "nothing to make" "$log"'
 
 echo "== Report"
-bash "$T/bin/sbatch" --job-name=report --cpus-per-task=2 "$C/report.sbatch" "$R" "$T/direct/novoloci" > /dev/null
+bash "$T/bin/sbatch" --job-name=report --cpus-per-task=2 "$C/report.sbatch" "$R" "$T/none" "$T/direct/novoloci" > /dev/null
 run_job 1008
 mkdir "$T/report" && tar xzf "$HOME/TEST_report_1008.tar.gz" -C "$T/report"
-check "the archive has the times of the steps of both runs" eval '[ "$(cat "$T"/report/*/running_*/steps.tsv | grep -c "^all")" = 2 ]'
+check "the archive has the times of the steps of both runs; a folder that is missing does no harm" eval '[ "$status" = 0 ] && [ "$(cat "$T"/report/*/running_*/steps.tsv | grep -c "^all")" = 2 ]'
 check "and no sequence" bash -c '! { find "$T/report" -name "*.gz" -exec zcat {} +; find "$T/report" -type f ! -name "*.gz" -exec cat {} +; } | grep -q "[ACGT]\{60\}"'
 cat "$T"/report/*/running_novoloci_min1000/steps.tsv
 
@@ -176,12 +178,12 @@ other() {  # other NAME STEPS SETTING=VALUE...: jobs with other settings; sets O
   # shellcheck disable=SC2086
   env "${settings[@]}" "$@" bash "$JOBS/submit.sh" "$O" $steps > /dev/null
 }
-echo "== NANOPlasty with reads of the circle"
-other mito "index nanoplasty" "READS=$T/mito/reads_r9.4.1@v3.6.fastq.gz"
+echo "== NANOPlasty with reads of the circle, and 40 threads as on the cluster"
+other mito "index nanoplasty" "READS=$T/mito/reads_r9.4.1@v3.6.fastq.gz" CORES=40
 M=$O; run_job "$id"; run_job "$((id + 1))"
 N=$M/nanoplasty/job_$((id + 1))
 check "the job succeeds" [ "$status" = 0 ]
-check "the reads that match the seed are counted" eval '[ "$(sed -n "s/^Reads of the index that match the sequence of the seed: \([0-9]*\) .*/\1/p" "$N/summary.txt")" -gt 100 ]'
+check "the reads that match the seed are counted, and their depth is that of the simulation, 60" eval 'sed -n "s/^Reads of the index that match the sequence of the seed: \([0-9]*\) .* \([0-9.]*\)$/\1 \2/p" "$N/summary.txt" | awk "{ good = \$1 > 100 && \$2 > 45 && \$2 < 75 } END { exit !good }"'
 circle_length=$(sed 1d "$T/mito/circle.fasta" | tr -d '\n' | wc -c)
 is_circle() {  # one contig, the circle from any base: 99.9 % identical over its whole length, with room for the lengths of the runs of A and T
   [ "$(records "$1")" = 1 ] || return 1
@@ -194,7 +196,7 @@ check "the contig is the whole circle, once" is_circle "$N/assembly_final_TEST_m
 echo "== NANOPlasty stopped before the time limit"
 id=$(($(queued) + 1001)); bash "$JOBS/submit.sh" "$M" nanoplasty > /dev/null
 start_job "$id"
-while kill -0 "$job_pid" 2> /dev/null && ! grep -q "NANOPlasty, 4 threads" "$log" 2> /dev/null; do sleep 0.5; done
+while kill -0 "$job_pid" 2> /dev/null && ! grep -q "NANOPlasty, 40 threads" "$log" 2> /dev/null; do sleep 0.5; done
 sleep 20; kill -USR1 "$job_pid"; end_job; cat "$log"
 check "the job ends well and says so" eval '[ "$status" = 0 ] && grep -q "stopped before the time limit" "$M/nanoplasty/job_$id/summary.txt"'
 

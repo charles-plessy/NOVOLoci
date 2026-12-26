@@ -46,10 +46,11 @@ runs() {  # the NOVOLoci runs of these settings on /flash, then the other folder
   n=0
   for folder in "$@"; do n=$((n + 1)); echo "other_$n $folder"; done
 }
-runs "$@" | while read -r name folder; do
-  to=$OUT/running_$name
+report_run() {  # report_run NAME FOLDER: an error, such as a file that the run deletes meanwhile, does not stop it
+  local name=$1 folder=$2 to=$OUT/running_$1 f last
   mkdir -p "$to"
   echo "$folder" > "$to/folder.txt"
+  if [ ! -d "$folder" ]; then echo "no such folder" | tee -a "$to/folder.txt"; return; fi
   cat "$folder/../state" "$folder/../identity" >> "$to/folder.txt" 2> /dev/null || true
   ls -l --time-style=full-iso "$folder" > "$to/files.txt"
   log "Times of the steps in $folder"
@@ -62,7 +63,8 @@ runs "$@" | while read -r name folder; do
     if [ -f "$f" ] && [[ $f != */log_extended_* ]]; then { head -n 300 "$f"; echo "[...]"; tail -n 3000 "$f"; } | without_sequences | gzip > "$to/$(basename "$f").gz"; fi
   done
   for f in "$folder"/../job_*/memory.txt "$folder"/../job_*/versions.txt; do if [ -f "$f" ]; then cp "$f" "$to/$(basename "$(dirname "$f")")_$(basename "$f")"; fi; done
-done
+}
+runs "$@" | while read -r name folder; do report_run "$name" "$folder" < /dev/null || true; done
 
 tar czf "$HOME/$NAME.tar.gz" -C "$WORK" "$NAME"
 log "Archive: $HOME/$NAME.tar.gz, $(stat -c %s "$HOME/$NAME.tar.gz") bytes"

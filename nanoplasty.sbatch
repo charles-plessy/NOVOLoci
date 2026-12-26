@@ -44,20 +44,18 @@ echo "index: $USED_INDEX, SHA-256 of its list of checksums $(sha256 "$INDEX/SHA2
 seed=""
 if [ -n "$SEED_FASTA" ]; then
   seed=$OUT/seed.fasta
+  check_seed
   awk '!/^>/ { gsub(/[^A-Za-z]/, ""); print toupper($0) }' "$SEED_FASTA" | tr -d '\n' > "$WORK/whole.txt"
-  length=$(stat -c %s "$WORK/whole.txt")
-  from=${SEED_RANGE%-*}; to=${SEED_RANGE#*-}
-  if [ "${from:=1}" -gt "${to:=$length}" ] || [ "$to" -gt "$length" ]; then echo "SEED_RANGE=$SEED_RANGE does not fit a sequence of $length bases." >&2; exit 1; fi
   { echo ">whole"; cat "$WORK/whole.txt"; echo; } > "$WORK/whole.fasta"
-  { echo ">seed"; cut -c "$from-$to" "$WORK/whole.txt"; } > "$seed"
-  log "Seed: bases $from to $to of the $length of $SEED_FASTA"
+  { echo ">seed"; cut -c "$seed_from-$seed_to" "$WORK/whole.txt"; } > "$seed"
+  log "Seed: bases $seed_from to $seed_to of the $seed_length of $SEED_FASTA"
 
   # Reads that match the whole sequence: identity of 80 % or more over 500 bases, or over half of a sequence shorter than 1,000 bases. The
   # length leaves out nuclear reads, which match runs of A or T.
-  shortest=$((length < 1000 ? length / 2 : 500))
+  shortest=$((seed_length < 1000 ? seed_length / 2 : 500))
   in_image blastn -task blastn -query "$WORK/whole.fasta" -db "$USED_INDEX/BLAST_DB_NP/1a/1a" -evalue 1e-20 -max_target_seqs 1000000 -num_threads "$CORES" \
     -outfmt "6 sseqid slen length pident qstart qend" 2> "$OUT/matching_reads.err" |
-    in_image perl "$CODE/matching_reads.pl" "$length" "$shortest" 80 > "$OUT/matching_reads.tsv" 2> "$OUT/summary.txt"
+    in_image perl "$CODE/matching_reads.pl" "$shortest" 80 "$seed_from" "$seed_to" > "$OUT/matching_reads.tsv" 2> "$OUT/summary.txt"
   cat "$OUT/summary.txt"
   if [ "$(wc -l < "$OUT/matching_reads.tsv")" -eq 1 ]; then
     echo "No read matches: NANOPlasty is not started." | tee -a "$OUT/summary.txt"

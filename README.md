@@ -4,8 +4,8 @@ This branch has no history in common with the source of NOVOLoci. It holds jobs 
 
 | Program | Origin | Where |
 |---|---|---|
-| NOVOLoci 1.0 | [ndierckx/NOVOLoci](https://github.com/ndierckx/NOVOLoci), tag `NOVOLoci1.0`, with the changes of the branches `extra-window-loop` and `reads-from-blastdb` of this repository | commit `273d145` of the branch `reads-from-blastdb`; `submit.sh` takes the script from there |
-| NANOPlasty 0.7 | [ndierckx/NANOPlasty](https://github.com/ndierckx/NANOPlasty), commit `3774d4a`, changed on 2026-12-25 to read the same index | `nanoplasty/NANOPlasty0.7.pl`; the change alone is `nanoplasty/reads_from_blastdb.patch`; only the seeds for animals are here |
+| NOVOLoci 1.0 | [ndierckx/NOVOLoci](https://github.com/ndierckx/NOVOLoci), tag `NOVOLoci1.0`, with the changes of the branches `extra-window-loop` and `reads-from-blastdb` of this repository | commit `4723d11` of the branch `reads-from-blastdb`; `submit.sh` takes the script from there |
+| NANOPlasty 0.7 | [ndierckx/NANOPlasty](https://github.com/ndierckx/NANOPlasty), commit `3774d4a`, changed on 2026-12-25 and 2026-12-26 to read the same index | `nanoplasty/NANOPlasty0.7.pl`; the change alone is `nanoplasty/reads_from_blastdb.patch`; only the seeds for animals are here |
 
 Both programs are by Nicolas Dierckxsens and under the AGPL-3.0, like everything on this branch (`LICENSE`). `PROGRAMS.sha256` holds the checksums of the two scripts that were tested.
 
@@ -23,6 +23,8 @@ This submits the job of the index, then, after it, one job of NANOPlasty and a c
 - `bash NOVOLoci_index-jobs/submit.sh RESULTS novoloci:rep2=4` starts another run on the same index;
 - `bash NOVOLoci_index-jobs/submit.sh RESULTS nanoplasty` runs NANOPlasty again, for example with another `SEED_FASTA` in `settings.sh`.
 
+The seed of NANOPlasty (`SEED_FASTA`, `SEED_RANGE`) needs 500 bases or more, of the mitochondrial genome of the species or of a close one: NANOPlasty starts from a read that aligns with it over 350 bases or more. Without `SEED_FASTA`, it takes its own panel of *cox1* sequences.
+
 | Job | Asks for | What it does |
 |---|---|---|
 | `index.sbatch` | 4 cores, 16 GB, 4 h | makes the index on `/flash`, compares each read in it with the read file, copies it to Bucket, compares the checksums there, deletes the copy on `/flash` |
@@ -32,7 +34,9 @@ This submits the job of the index, then, after it, one job of NANOPlasty and a c
 
 At its end NANOPlasty compares the assembly with itself to make statistics. For a mitochondrial genome with hundreds of long runs of A or T this can take longer than the assembly; the contigs are already written then.
 
-The jobs read the index where it is, on Bucket. With `INDEX_ON_FLASH=yes` in `settings.sh`, those that start later use a copy on `/flash`.
+For each search in the index, both programs start `CORES` - 1 `blastn`, each on a range of the reads. Each `blastn` has one thread, because with two it can wait without end when it is that of BLAST+ 2.16.0, the version in the image of NOVOLoci 1.0. This happened in 18 of 400 searches of a test, and in none of 1,000 with one thread. (The commit `273d145` of `reads-from-blastdb` had two threads.)
+
+The jobs read the index where it is, on Bucket. With `INDEX_ON_FLASH=yes` in `settings.sh`, those that start later use a copy on `/flash`, `SCRATCH_DIR/index_min<LEN>/`, which has to be deleted by hand when no job needs it any more.
 
 ## Files
 
@@ -69,12 +73,14 @@ cd ~ && sbatch RESULTS/code_<commit>/report.sbatch RESULTS [FOLDER_OF_ANOTHER_RU
 
 ## Tests
 
-`test/test.sh` runs all jobs with the real programs on simulated reads, with stand-ins for Slurm, Singularity, `ssh` and `scp`; the jobs see the folder that stands for Bucket read-only. It needs root on a virtual machine and takes about 12 minutes on 2 cores. On 2026-12-26, with bash 4.4 and BLAST+ 2.16.0, all 42 checks passed, among them:
+`test/test.sh` runs all jobs with the real programs on simulated reads, with stand-ins for Slurm, Singularity, `ssh` and `scp`; the jobs see the folder that stands for Bucket read-only. It needs root on a virtual machine and takes about 10 minutes on 2 cores. On 2026-12-26, with bash 4.4 and BLAST+ 2.16.0, all 44 checks passed, among them:
 
 - a NOVOLoci run that is stopped by USR1, then killed, then completed by a third job gives the raw and final contigs of a run without the jobs;
-- NANOPlasty gives the simulated circle, whole and once. (Its first base and the length of a few runs of A or T vary between runs of the same program.)
+- NANOPlasty with 40 threads gives the simulated circle, whole and once. (Its first base and the length of a few runs of A or T vary between runs of the same program.)
 - an index or a copy of it that changed by one byte, an incomplete read file, a file with two copies of the reads and a wrong copy on Bucket are refused.
 
-With 15.2 Gb of simulated reads (2.56 million) on 2 cores, the index job made an index of 3.9 GB in 156 s and compared it with the reads in 260 s. NANOPlasty with 40 threads then gave the mitochondrial genome that was mixed in at 100 times (PP146516, 39 kb, half of it in runs of 7 or more equal bases) as one circle, after 3 minutes; its statistics took 19 more.
+With 15.2 Gb of simulated reads (2.56 million) on 2 cores, the index job made an index of 3.9 GB in 156 s and compared it with the reads in 260 s. NANOPlasty with 40 threads then gave the mitochondrial genome that was mixed in at 100 times (PP146516, 39 kb, half of it in runs of 7 or more equal bases) as one circle, after 3 minutes; its statistics took 20 more. The search that counts the reads of the seed gave a depth of 91 on the seed.
+
+With BLAST+ 2.16.0, the two programs give the same contigs as the unchanged ones when these have a single database too: on simulated reads, NOVOLoci with 4, 6 and 40 threads and NANOPlasty with 2 and 4; NOVOLoci also on the demo of its repository.
 
 Not tested: a real network file system, more than 2 cores, real reads.

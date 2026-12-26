@@ -2,7 +2,7 @@
 # shellcheck shell=bash disable=SC2034  # variables used by the scripts that source this file
 
 # The patched NOVOLoci: this commit of the branch reads-from-blastdb of the repository that holds this branch too.
-NOVOLOCI_COMMIT=273d1453419a354755455cd228091de8ce44dd94
+NOVOLOCI_COMMIT=4723d1165dfe30dd96b2b0038332f655760257a7
 
 log() { echo "[$(date '+%F %T')] $*"; }
 
@@ -63,6 +63,17 @@ use_index() {  # sets USED_INDEX: the index on Bucket, or its copy on /flash if 
     fi
   fi
   log "Index: $USED_INDEX, checksums as when it was made"
+}
+
+check_seed() {  # the part SEED_RANGE of the sequence in SEED_FASTA can serve as seed; sets seed_from, seed_to, and seed_length, the length of the whole sequence
+  seed_length=$(grep -v '^>' "$SEED_FASTA" | tr -cd 'A-Za-z' | wc -c)
+  seed_from=${SEED_RANGE%-*}
+  seed_to=${SEED_RANGE#*-}
+  : "${seed_from:=1}" "${seed_to:=$seed_length}"
+  if [ "$seed_to" -gt "$seed_length" ] || [ $((seed_to - seed_from + 1)) -lt 500 ]; then
+    echo "The seed is bases $seed_from to $seed_to of the $seed_length of $SEED_FASTA. It needs 500 bases or more of this sequence, since NANOPlasty starts from a read that aligns with it over 350 bases or more." >&2
+    return 1
+  fi
 }
 
 contigs() {  # contigs FASTA: number of contigs, bases, N50, longest

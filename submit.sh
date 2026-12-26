@@ -20,9 +20,10 @@
 #   PLOIDY R10 MIN_LEN  NOVOLoci's "Ploidy", "R10" and "Min read length NP" (default: 1, no, 1000)
 #   CORES               cores of a NANOPlasty or NOVOLoci job (default: 40), with 4 GB of memory each
 #   SEED_FASTA          file with one sequence, the seed of NANOPlasty (default: none, NANOPlasty takes its own panel of cox1 sequences)
-#   SEED_RANGE          part of this sequence to use, such as 5051-5400 (default: all); the whole sequence serves to count the reads that match it
+#   SEED_RANGE          part of this sequence to use, such as 1001-2300 (default: all); the whole sequence serves to count the reads that match it.
+#                       At least 500 bases: NANOPlasty starts from a read that aligns with the seed over 350 bases or more
 #   FULL_DATASET        NANOPlasty's "Use full dataset" (default: yes)
-#   SCRATCH_DIR             folder on /flash (default: /flash/<unit>/<user>/<SAMPLE>_index_jobs, with the unit of RESULTS)
+#   SCRATCH_DIR         folder on /flash (default: /flash/<unit>/<user>/<SAMPLE>_index_jobs, with the unit of RESULTS)
 #   INDEX_ON_FLASH      yes: the jobs read a copy of the index on /flash (default: no, they read it on Bucket)
 set -euo pipefail
 umask 002
@@ -63,8 +64,9 @@ else
   [[ $PLOIDY =~ ^[1-9]$ && $R10 =~ ^(yes|no)$ && $MIN_LEN =~ ^[1-9][0-9]*$ && $CORES =~ ^[1-9][0-9]*$ && $FULL_DATASET =~ ^(yes|no)$ && $INDEX_ON_FLASH =~ ^(yes|no)$ ]] ||
     fail "PLOIDY=$PLOIDY R10=$R10 MIN_LEN=$MIN_LEN CORES=$CORES FULL_DATASET=$FULL_DATASET INDEX_ON_FLASH=$INDEX_ON_FLASH: one of them is not possible."
   if [ -n "$SEED_FASTA" ]; then
-    [[ $SEED_FASTA =~ $safe && -s $SEED_FASTA && $SEED_RANGE =~ ^([1-9][0-9]*-[1-9][0-9]*)?$ ]] || fail "SEED_FASTA=$SEED_FASTA SEED_RANGE=$SEED_RANGE: a file and a range such as 5051-5400."
+    [[ $SEED_FASTA =~ $safe && -s $SEED_FASTA && $SEED_RANGE =~ ^([1-9][0-9]*-[1-9][0-9]*)?$ ]] || fail "SEED_FASTA=$SEED_FASTA SEED_RANGE=$SEED_RANGE: a file and a range such as 1001-2300."
     [ "$(grep -c '^>' "$SEED_FASTA")" = 1 ] || fail "$SEED_FASTA must hold one sequence."
+    check_seed || fail "Nothing was submitted."
   elif [ -n "$SEED_RANGE" ]; then fail "SEED_RANGE without SEED_FASTA."; fi
   if [ -z "${SCRATCH_DIR:-}" ]; then
     [[ $RESULTS =~ ^/bucket/([^/]+)/ ]] || fail "Give SCRATCH_DIR, a folder on /flash: RESULTS is not in /bucket/<unit>/."
