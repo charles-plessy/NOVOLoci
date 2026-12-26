@@ -1063,7 +1063,8 @@ sub bdb_seed_id
 #Divides the reads between the blastn that search them at the same time, so that a search uses several CPUs. NOVOLoci 1.0 does this when it makes
 #the databases, one for each blastn. Here it is done when a run starts: small alias files, <path>1.nal, <path>2.nal..., each give a range of the
 #reads, and the index stays in one piece. Takes and returns a list of numbers and names (as for blastn -db). As many databases as ranges, or more,
-#are returned as they are: one blastn for each
+#are returned as they are: one blastn for each. These blastn must have one thread each: with BLAST+ 2.16.0, a blastn with more threads
+#(-num_threads 2) that searches a range can hang (18 of 400 searches in a test; none with 2.12.0 or 2.17.0, none with one thread)
 sub bdb_ranges
 {
     my ($bdb, $ranges, $path, %databases) = @_;
@@ -5227,7 +5228,7 @@ LONGER_LAST_600_PB:
                 foreach my $pid_tmp (keys %ret_data_PB)
                 {
                     my $file_tmp = $TMP_directory."blast_tmp_DB_PB_".$id."_".$y."_".$pid_tmp.".txt";
-                    my $command_DB = "blastn -query ".$query_file_DB." -db ".$ret_data_PB{$pid_tmp}." -out ".$file_tmp." -outfmt 7 -qcov_hsp_perc ".$query_coverage." -num_threads 2 -dust no &";
+                    my $command_DB = "blastn -query ".$query_file_DB." -db ".$ret_data_PB{$pid_tmp}." -out ".$file_tmp." -outfmt 7 -qcov_hsp_perc ".$query_coverage." -dust no &";
                     syscmd($command_DB);             
                     $output_files_DB{$file_tmp} = undef;
                     $output_files_DB2{$file_tmp} = undef;
@@ -17432,7 +17433,7 @@ LONGER_LAST_600_NP_BACK:
 					foreach my $pid_tmp (keys %ret_data_NP)
 					{
 						my $file_tmp = $TMP_directory."blast_tmp_DB_NP_back_".$id."_".$y."_".$pid_tmp.".txt";
-						my $command_DB = "blastn -query ".$query_file_DB." -db ".$ret_data_NP{$pid_tmp}." -out ".$file_tmp." -outfmt 7 -qcov_hsp_perc ".$query_coverage_back." -num_threads 2 -dust no &";
+						my $command_DB = "blastn -query ".$query_file_DB." -db ".$ret_data_NP{$pid_tmp}." -out ".$file_tmp." -outfmt 7 -qcov_hsp_perc ".$query_coverage_back." -dust no &";
 						syscmd($command_DB);             
 						$output_files_DB_back{$file_tmp} = undef;
 						$output_files_DB2_back{$file_tmp} = undef;
