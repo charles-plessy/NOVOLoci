@@ -1,0 +1,343 @@
+From cb27c6913a62e806143f85ccf31ecbaa041a2f43 Mon Sep 17 00:00:00 2001
+From: Charles Plessy <charles.plessy@oist.jp>
+Date: Sat, 26 Dec 2026 15:57:55 +0000
+Subject: [PATCH] Repeatable runs: setting "Random seed" in the configuration
+ file
+
+Runs of NANOPlasty 0.7 on the same reads with the same settings differ, for example in the start read and so in the first base of a circle. With this change, runs with the same random seed give the same contigs and the same logs, times aside. Another seed gives a replicate.
+
+Sources of the differences, and what is changed:
+
+- Perl goes through a hash in an order that changes with each start. This order can only be fixed before Perl starts, with the variables PERL_HASH_SEED and PERL_PERTURB_KEYS (Perl 5.18 or later). The program sets them from the configuration file (Random seed, 1 if it is not given) and starts itself once more, with the same process ID, before it writes anything.
+- The databases were known by the process ID of the program that made them, or by their place in the folder when they are used again. They are now known by the name of their part (1a, 2a...).
+- The results of the searches and alignments that run side by side were read as they came, or in an order that depends on the path of the folder. They are now read in the order in which they were started (alignments) or of their names (searches, merging). The function wait_for_result waits for the complete result. If there is none after 10 minutes, the program goes on as before.
+
+The assembly still depends on Threads, which sets the number of databases and of alignments side by side, and on the versions of Perl, BLAST+ and kalign.
+
+Tests with Perl 5.38.2, BLAST+ 2.16.0 and kalign 3.3.5, on simulated reads:
+
+- Version 0.7, 8 runs on 2 data sets: 3 different starts of the circle in 5 runs on the first, the same contig but different logs in 3 runs on the second.
+- This version, 5 pairs of runs, the second run of each pair with random pauses in blastn: contigs and logs identical in each pair. Nanopore and PacBio reads, a seed file and the seeds of the program (chloro, mito), random seeds 1 and 2. A run on the databases of another run gives the same contig and log of the contig. The type mito_plant was not tested.
+- With the hash seed alone, the start of the circle still depends on the folder.
+- Run time on 2 processors, 4 threads, one run each: 45 s instead of 109 s (circle of 16 kb). The program waited by steps of half a second when no alignment had ended.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ NANOPlasty0.7.pl      | 93 +++++++++++++++++++++++++++++++++----------
+ README.md             |  3 ++
+ config_nanoplasty.txt |  3 ++
+ 3 files changed, 79 insertions(+), 20 deletions(-)
+
+diff --git a/NANOPlasty0.7.pl b/NANOPlasty0.7.pl
+index cc8f811..3ec38c8 100644
+--- a/NANOPlasty0.7.pl
++++ b/NANOPlasty0.7.pl
+@@ -45,6 +45,7 @@ use FindBin qw($RealBin);
+ use Digest::MD5;
+ #use POSIX ":sys_wait_h";
+ my $config = "";
++my @arguments = @ARGV;
+ GetOptions (
+             "c=s" => \$config,
+             ) or die "Incorrect usage!\n";
+@@ -126,6 +127,7 @@ my $PB_reads = "";
+ my $output_path = "";
+ my $reverse_seed = "yes";
+ my $maxProcs = '5';
++my $random_seed = "";
+ my $minimum_read_length_NP = '1000';
+ my $minimum_read_length_PB = '1000';
+ # "Use full dataset" (last line of the Nanopore / PacBio section): "yes" = no subsampling, every read is used
+@@ -606,6 +608,11 @@ while (my $line = <CONFIG>)
+             }
+         }
+     }
++    if ($line =~ m/.*Random seed\s+\=\s+(.*?)(Chloroplast sequence.*)*$/)
++    {
++        $random_seed = $1;
++        chomp $random_seed;
++    }
+     # 'Mito plant DB' is no longer a config field (the DB ships in resources/); an old config line is ignored
+     if ($line =~ m/.*Chloroplast sequence\s+\=\s+(.*?)(Mito plant DB.*|Output path.*)*$/)
+     {
+@@ -787,6 +794,25 @@ if ($variance_detection eq "no")
+     $variance_detection = "";
+ }
+ $project =~ tr/: /__/;
++
++# Fixed random seed ---------------------------------------------------------------------------------------------
++# Perl goes through a hash in an order that changes with each start of the program, which changes the assembly. The order
++# is only fixed when these two variables are set before Perl starts, so the program starts itself once more.
++if ($random_seed eq "")
++{
++    $random_seed = '1';
++}
++elsif ($random_seed !~ m/^\d{1,9}$/)
++{
++    die "\nThe random seed should be a whole number (0 to 999999999): $random_seed\n";
++}
++my $hash_seed = sprintf("%08x", $random_seed) x 8; # all 32 bytes of the seed of Perl, the last 16 are for keys of up to 24 characters
++if ($ENV{PERL_HASH_SEED} ne $hash_seed || $ENV{PERL_PERTURB_KEYS} ne "0")
++{
++    $ENV{PERL_HASH_SEED} = $hash_seed;
++    $ENV{PERL_PERTURB_KEYS} = "0";
++    exec($^X, (map {"-I".$_} @INC), $0, @arguments) or die "\nCan't start again with the random seed, $!\n";
++}
+ my $project0 = $project;
+ if ($type eq "mito_plant" && $chloro_file eq "")
+ {
+@@ -957,6 +983,7 @@ print "Save assembled reads  = ".$save_reads."\n";
+ print "Seed Input            = ".$seed_input0."\n";
+ print "Extend seed directly  = ".$extend_seed_directly."\n";
+ print "Threads               = ".$maxProcs."\n";
++print "Random seed           = ".$random_seed."\n";
+ print "Chloroplast sequence  = ".$chloro_file."\n";
+ print "Output path           = ".$output_path."\n\n";
+ 
+@@ -991,6 +1018,7 @@ print OUTPUT4 "Save assembled reads  = ".$save_reads."\n";
+ print OUTPUT4 "Seed Input            = ".$seed_input0."\n";
+ print OUTPUT4 "Extend seed directly  = ".$extend_seed_directly."\n";
+ print OUTPUT4 "Threads               = ".$maxProcs."\n";
++print OUTPUT4 "Random seed           = ".$random_seed."\n";
+ print OUTPUT4 "Chloroplast sequence  = ".$chloro_file."\n";
+ print OUTPUT4 "Output path           = ".$output_path."\n\n";
+ 
+@@ -1637,7 +1665,7 @@ sub
+ { 
+     my @str = @_;
+     my %hash_tmp = %{$str[5]};
+-    my $pid = $str[0];
++    my $pid = $str[2]; # name of the part (1a, 2a...), the process ID would change the order of the databases
+ 
+     # retrieve data structure from child
+     if (defined($pid))
+@@ -2049,7 +2077,7 @@ COUNT_LINES:
+                 
+         if ($use_quality_scores_NP eq "yes")
+         {
+-            foreach my $NP_reads_tmp (keys %NP_reads)
++            foreach my $NP_reads_tmp (sort keys %NP_reads)
+             {
+                 my $output_file16_tmp  = $output_path."QUALITY_SCORES_TMP_".$NP_reads{$NP_reads_tmp}.".txt";
+                 push @QUALITY_HASH, $output_file16_tmp;
+@@ -2088,7 +2116,7 @@ COUNT_LINES:
+             my $pid;
+             if ($file_count > 1)
+             {
+-                $pid = $pm->start and next;
++                $pid = $pm->start($NP_reads{$NP_reads_tmp}) and next;
+             }
+        srand();     
+             my $check_zip_long = substr $NP_reads_tmp, -2;
+@@ -2396,14 +2424,12 @@ if ($input_reads_DB_folder_NP ne "")
+ {
+     my $directory_DB_tmp1 = $directory_DB_NP.$output_path_test;
+     opendir(DIR2, $directory_DB_tmp1) or die "Could not open $directory_DB_tmp1\n";
+-    my $count_tmp = '1';
+-    while (my $filename = readdir(DIR2))
++    foreach my $filename (sort readdir(DIR2))
+     {
+         if (-d $directory_DB_tmp1.$filename && $filename ne "." && $filename ne "..")
+         {
+             my $directory_DB_tmp2 = $directory_DB_tmp1.$filename.$output_path_test.$filename;
+-            $ret_data_NP{$count_tmp} = $directory_DB_tmp2;
+-            $count_tmp++;
++            $ret_data_NP{$filename} = $directory_DB_tmp2;
+         }
+     }
+     closedir DIR2;
+@@ -2617,7 +2643,7 @@ sub
+ { 
+     my @str = @_;
+     my %hash_tmp = %{$str[5]};
+-    my $pid_PB = $str[0];
++    my $pid_PB = $str[2]; # name of the part (1a, 2a...), the process ID would change the order of the databases
+ 
+     # retrieve data structure from child
+     if (defined($pid_PB))
+@@ -3040,7 +3066,7 @@ COUNT_LINES_PB:
+             my $pid_PB;
+             if ($file_count > 1)
+             {
+-                $pid_PB = $pm_PB->start and next;
++                $pid_PB = $pm_PB->start($PB_reads{$PB_reads_tmp}) and next;
+             }
+        srand();     
+             my $check_zip_long = substr $PB_reads_tmp, -2;
+@@ -3309,14 +3335,12 @@ if ($input_reads_DB_folder_PB ne "")
+ {
+     my $directory_DB_tmp1 = $directory_DB_PB.$output_path_test;
+     opendir(DIR_PB3, $directory_DB_tmp1) or die "Could not open $directory_DB_tmp1\n";
+-    my $count_tmp = '1';
+-    while (my $filename = readdir(DIR_PB3))
++    foreach my $filename (sort readdir(DIR_PB3))
+     {
+         if (-d $directory_DB_tmp1.$filename && $filename ne "." && $filename ne "..")
+         {
+             my $directory_DB_tmp2 = $directory_DB_tmp1.$filename.$output_path_test.$filename;
+-            $ret_data_PB{$count_tmp} = $directory_DB_tmp2;
+-            $count_tmp++;
++            $ret_data_PB{$filename} = $directory_DB_tmp2;
+         }
+     }
+     closedir DIR_PB3;
+@@ -3500,6 +3524,29 @@ if ($average_length_filtered_PB < 2000 && ($minimum_read_length_PB eq "" || $min
+     }
+ }
+ 
++# Waits until a blastn that runs in the background has written its complete result (-outfmt 5 or 7), so that the results are read
++# in the same order in each run. A result that is not complete after 10 minutes is not waited for again.
++my %no_result;
++sub wait_for_result {
++    my $file_tmp = shift;
++    my $waited = '0';
++    while (!exists($no_result{$file_tmp}))
++    {
++        if (-s $file_tmp && open(my $fh_tmp, "<", $file_tmp))
++        {
++            my $end_tmp = "";
++            seek($fh_tmp, -50, 2) or seek($fh_tmp, 0, 0);
++            read($fh_tmp, $end_tmp, 50);
++            close $fh_tmp;
++            return if ($end_tmp =~ m/(<\/BlastOutput>\n\n|# BLAST processed \d+ queries\n)\z/);
++        }
++        my $pause = $waited < 1 ? 0.002 : 0.05;
++        sleep($pause);
++        $waited += $pause;
++        $no_result{$file_tmp} = undef if ($waited > 600);
++    }
++}
++
+ #spin up worker early before creating big hash---------
+ 
+ my $chnl;
+@@ -4171,8 +4218,9 @@ NEXT_SEED_FINAL_CHECK0b:
+     }
+     sleep (2);
+        
+-DB_RESULTS_SEED:  foreach my $blast_db_results_tmp (keys %output_files_DB_seed)
++DB_RESULTS_SEED:  foreach my $blast_db_results_tmp (sort keys %output_files_DB_seed)
+     {
++        wait_for_result($blast_db_results_tmp);
+         if (-s $blast_db_results_tmp)
+         {
+             my $file_complete = "";
+@@ -5587,8 +5635,9 @@ SKIP_TO_CONFIRMED_PB:
+ 				}
+                 
+                 
+-DB_RESULTS_PB:  foreach my $blast_db_results_tmp (keys %output_files_DB)
++DB_RESULTS_PB:  foreach my $blast_db_results_tmp (sort keys %output_files_DB)
+                 {
++                    wait_for_result($blast_db_results_tmp);
+                     if (-s $blast_db_results_tmp)
+                     {
+                         my $file_complete = "";
+@@ -6392,11 +6441,11 @@ DOUBLE_MATCH_PB1:
+ 					delete $output_files_DB2{$blast_db_results_tmp};
+                 }
+ BLAST_RUN_PB:
+-BLAST1_PB:      foreach my $length_tmp (sort {$a <=> $b} keys %input_files_blast)
++BLAST1_PB:      foreach my $length_tmp (sort {$b <=> $a} keys %input_files_blast) # in the order in which they were started
+                 {    
+                     my $id_tmp3 = $id_by_length{$length_tmp};
+ 					
+-					foreach my $read_file_tmp (keys %{$input_files_blast{$length_tmp}})
++					foreach my $read_file_tmp (sort keys %{$input_files_blast{$length_tmp}})
+                     {
+ 						foreach my $ref_file_tmp (keys %{$input_files_blast{$length_tmp}{$read_file_tmp}})
+ 						{
+@@ -6404,6 +6453,7 @@ BLAST1_PB:      foreach my $length_tmp (sort {$a <=> $b} keys %input_files_blast
+ 							{	
+ 								my $double_match_tmp = $input_files_blast{$length_tmp}{$read_file_tmp}{$ref_file_tmp}{$length_final_tmp};              
+ 								my $input_BLAST  =  $TMP_directory."blast_tmp_".$id."_".$y."_".$double_match_tmp."_".$id_tmp3.".txt";
++								wait_for_result($input_BLAST);
+ 
+ 								if (-s $input_BLAST)
+ 								{
+@@ -15443,8 +15493,9 @@ SKIP_TO_CONFIRMED_NP:
+                 #my $time1b_tmp = $time1b - $time_START;
+                 #print {$filehandle{$seed_id2}} $time1b_tmp." TIME1b\n";
+ 				
+-DB_RESULTS_NP:  foreach my $blast_db_results_tmp (keys %output_files_DB)
++DB_RESULTS_NP:  foreach my $blast_db_results_tmp (sort keys %output_files_DB)
+                 {
++                    wait_for_result($blast_db_results_tmp);
+                     if (-s $blast_db_results_tmp)
+                     {
+ 						my $file_complete = "";
+@@ -16236,11 +16287,11 @@ DOUBLE_MATCH1:
+ 					delete $output_files_DB2{$blast_db_results_tmp};
+                 }
+ BLAST_RUN_NP:	
+-BLAST1_NP:      foreach my $length_tmp (sort {$a <=> $b} keys %input_files_blast)
++BLAST1_NP:      foreach my $length_tmp (sort {$b <=> $a} keys %input_files_blast) # in the order in which they were started
+                 {                
+                     my $id_tmp3 = $id_by_length{$length_tmp};
+                     
+-                    foreach my $read_file_tmp (keys %{$input_files_blast{$length_tmp}})
++                    foreach my $read_file_tmp (sort keys %{$input_files_blast{$length_tmp}})
+                     {
+ 						foreach my $ref_file_tmp (keys %{$input_files_blast{$length_tmp}{$read_file_tmp}})
+ 						{
+@@ -16248,6 +16299,7 @@ BLAST1_NP:      foreach my $length_tmp (sort {$a <=> $b} keys %input_files_blast
+ 							{	
+ 								my $double_match_tmp = $input_files_blast{$length_tmp}{$read_file_tmp}{$ref_file_tmp}{$length_final_tmp};              
+ 								my $input_BLAST  =  $TMP_directory."blast_tmp_".$id."_".$y."_".$double_match_tmp."_".$id_tmp3.".txt";
++								wait_for_result($input_BLAST);
+ 
+ 								if (-s $input_BLAST)
+ 								{
+@@ -36339,6 +36391,7 @@ NEXT_CONTIG: foreach my $subject_id (sort keys %files)
+     }
+     my $file_complete = "";
+     my $file_tmp = $files{$subject_id};
++    wait_for_result($file_tmp);
+     if (-e $file_tmp)
+     {
+         my $contig_seq = $contigs{$subject_id};
+diff --git a/README.md b/README.md
+index b332597..fda3ad0 100644
+--- a/README.md
++++ b/README.md
+@@ -88,6 +88,7 @@ Save assembled reads  =
+ Seed Input            = 
+ Extend seed directly  = 
+ Threads               = 5
++Random seed           = 
+ Chloroplast sequence  = 
+ Output path           = /path/to/output_folder/
+ 
+@@ -121,6 +122,8 @@ Seed Input            = The path to the file that contains the seed sequence (op
+ Extend seed directly  = This gives the option to extend the seed directly, in stead of finding matching reads. Only use this when your seed 
+                         originates from the same sample and there are no possible mismatches (yes/no)
+ Threads               = It is strongly adviced to use multiple cores for the assembly, give here the available cores
++Random seed           = A whole number (default: 1). Runs with the same reads, settings and random seed give the same assembly (with the same versions
++                        of Perl, BLAST+ and kalign). Another number gives a replicate, which can differ
+ Output path           = /path/to/output_folder/
+ 
+ Nanopore reads:
+diff --git a/config_nanoplasty.txt b/config_nanoplasty.txt
+index 3e65174..a2f6163 100644
+--- a/config_nanoplasty.txt
++++ b/config_nanoplasty.txt
+@@ -6,6 +6,7 @@ Save assembled reads  =
+ Seed Input            = 
+ Extend seed directly  = 
+ Threads               = 5
++Random seed           = 
+ Chloroplast sequence  = 
+ Output path           = /path/to/output_folder/
+ 
+@@ -35,6 +36,8 @@ Seed Input            = The path to the file that contains the seed sequence (op
+ Extend seed directly  = This gives the option to extend the seed directly, in stead of finding matching reads. Only use this when your seed 
+                         originates from the same sample and there are no possible mismatches (yes/no)
+ Threads               = It is strongly adviced to use multiple cores for the assembly, give here the available cores
++Random seed           = A whole number (default: 1). Runs with the same reads, settings and random seed give the same assembly (with the same versions
++                        of Perl, BLAST+ and kalign). Another number gives a replicate, which can differ
+ Output path           = /path/to/output_folder/
+ 
+ Nanopore reads:
+-- 
+2.43.0
+
