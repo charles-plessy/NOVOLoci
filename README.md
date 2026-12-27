@@ -3,10 +3,10 @@
 Jobs for Deigo, the cluster of OIST, that compare NOVOLoci 1.0 and NANOPlasty 0.7 as published with the same programs and one patch each
 (`patches/`). This branch has no history in common with the source of NOVOLoci.
 
-The patches make runs repeatable (setting `Random seed` in the configuration file). They also change how the programs wait for the
-alignments of the reads: the published versions wait by steps of half a second, the patched ones look every few milliseconds, and read the results
-in the order in which the alignments were started. The benchmark measures the run times, and whether runs with the same random seed give
-the same contigs and logs.
+The patches make runs repeatable (setting `Random seed` in the configuration file). They also change how the programs wait for the alignments of
+the reads: the published versions wait by steps of half a second, the patched ones look every few milliseconds, and read the results in the order
+in which the alignments were started. In NANOPlasty, the random seed also decides which start read is tried first. The benchmark measures the run
+times, and whether runs with the same random seed give the same contigs and logs.
 
 | Part | Runs |
 |---|---|

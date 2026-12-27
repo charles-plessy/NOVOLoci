@@ -1,35 +1,36 @@
-From cb27c6913a62e806143f85ccf31ecbaa041a2f43 Mon Sep 17 00:00:00 2001
+From baba5aab0ff154792507c401d80d1bd4a5209c94 Mon Sep 17 00:00:00 2001
 From: Charles Plessy <charles.plessy@oist.jp>
 Date: Sat, 26 Dec 2026 15:57:55 +0000
 Subject: [PATCH] Repeatable runs: setting "Random seed" in the configuration
  file
 
-Runs of NANOPlasty 0.7 on the same reads with the same settings differ, for example in the start read and so in the first base of a circle. With this change, runs with the same random seed give the same contigs and the same logs, times aside. Another seed gives a replicate.
+Runs of NANOPlasty 0.7 on the same reads with the same settings differ, for example in the start read and so in the first base of a circle. With this change, runs with the same random seed give the same contigs and the same logs, times aside. Another seed gives a replicate, which can begin with another start read.
 
 Sources of the differences, and what is changed:
 
 - Perl goes through a hash in an order that changes with each start. This order can only be fixed before Perl starts, with the variables PERL_HASH_SEED and PERL_PERTURB_KEYS (Perl 5.18 or later). The program sets them from the configuration file (Random seed, 1 if it is not given) and starts itself once more, with the same process ID, before it writes anything.
 - The databases were known by the process ID of the program that made them, or by their place in the folder when they are used again. They are now known by the name of their part (1a, 2a...).
 - The results of the searches and alignments that run side by side were read as they came, or in an order that depends on the path of the folder. They are now read in the order in which they were started (alignments) or of their names (searches, merging). The function wait_for_result waits for the complete result. If there is none after 10 minutes, the program goes on as before.
+- The start read depends on the order of the databases. This is now the order of their names, and the random seed decides which one comes first.
 
 The assembly still depends on Threads, which sets the number of databases and of alignments side by side, and on the versions of Perl, BLAST+ and kalign.
 
 Tests with Perl 5.38.2, BLAST+ 2.16.0 and kalign 3.3.5, on simulated reads:
 
-- Version 0.7, 8 runs on 2 data sets: 3 different starts of the circle in 5 runs on the first, the same contig but different logs in 3 runs on the second.
-- This version, 5 pairs of runs, the second run of each pair with random pauses in blastn: contigs and logs identical in each pair. Nanopore and PacBio reads, a seed file and the seeds of the program (chloro, mito), random seeds 1 and 2. A run on the databases of another run gives the same contig and log of the contig. The type mito_plant was not tested.
+- Version 0.7, 8 runs on 2 data sets: 3 different starts of the circle in 5 runs on the first, the same contig but different logs in 3 runs on the second. The random seeds 1 to 3 of this version give the same 3 starts.
+- This version, 9 pairs of runs, the second run of each pair with random pauses in blastn: contigs and logs identical in each pair. Nanopore and PacBio reads, a seed file and the seeds of the program (chloro, mito), random seeds 1 to 3. A run on the databases of another run gives the same contig and log of the contig. The type mito_plant was not tested.
 - With the hash seed alone, the start of the circle still depends on the folder.
 - Run time on 2 processors, 4 threads, one run each: 45 s instead of 109 s (circle of 16 kb). The program waited by steps of half a second when no alignment had ended.
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 ---
- NANOPlasty0.7.pl      | 93 +++++++++++++++++++++++++++++++++----------
+ NANOPlasty0.7.pl      | 99 ++++++++++++++++++++++++++++++++++---------
  README.md             |  3 ++
  config_nanoplasty.txt |  3 ++
- 3 files changed, 79 insertions(+), 20 deletions(-)
+ 3 files changed, 85 insertions(+), 20 deletions(-)
 
 diff --git a/NANOPlasty0.7.pl b/NANOPlasty0.7.pl
-index cc8f811..3ec38c8 100644
+index cc8f811..a6a428a 100644
 --- a/NANOPlasty0.7.pl
 +++ b/NANOPlasty0.7.pl
 @@ -45,6 +45,7 @@ use FindBin qw($RealBin);
@@ -181,7 +182,7 @@ index cc8f811..3ec38c8 100644
          }
      }
      closedir DIR_PB3;
-@@ -3500,6 +3524,29 @@ if ($average_length_filtered_PB < 2000 && ($minimum_read_length_PB eq "" || $min
+@@ -3500,6 +3524,35 @@ if ($average_length_filtered_PB < 2000 && ($minimum_read_length_PB eq "" || $min
      }
  }
  
@@ -208,21 +209,27 @@ index cc8f811..3ec38c8 100644
 +    }
 +}
 +
++# The start read depends on the order of the databases: the random seed decides which one comes first
++sub start_with_random_seed {
++    my $first_tmp = @_ > 0 ? ($random_seed-1) % @_ : '0';
++    return (@_[$first_tmp..$#_], @_[0..$first_tmp-1]);
++}
++
  #spin up worker early before creating big hash---------
  
  my $chnl;
-@@ -4171,8 +4218,9 @@ NEXT_SEED_FINAL_CHECK0b:
+@@ -4171,8 +4224,9 @@ NEXT_SEED_FINAL_CHECK0b:
      }
      sleep (2);
         
 -DB_RESULTS_SEED:  foreach my $blast_db_results_tmp (keys %output_files_DB_seed)
-+DB_RESULTS_SEED:  foreach my $blast_db_results_tmp (sort keys %output_files_DB_seed)
++DB_RESULTS_SEED:  foreach my $blast_db_results_tmp (start_with_random_seed(sort keys %output_files_DB_seed))
      {
 +        wait_for_result($blast_db_results_tmp);
          if (-s $blast_db_results_tmp)
          {
              my $file_complete = "";
-@@ -5587,8 +5635,9 @@ SKIP_TO_CONFIRMED_PB:
+@@ -5587,8 +5641,9 @@ SKIP_TO_CONFIRMED_PB:
  				}
                  
                  
@@ -233,7 +240,7 @@ index cc8f811..3ec38c8 100644
                      if (-s $blast_db_results_tmp)
                      {
                          my $file_complete = "";
-@@ -6392,11 +6441,11 @@ DOUBLE_MATCH_PB1:
+@@ -6392,11 +6447,11 @@ DOUBLE_MATCH_PB1:
  					delete $output_files_DB2{$blast_db_results_tmp};
                  }
  BLAST_RUN_PB:
@@ -247,7 +254,7 @@ index cc8f811..3ec38c8 100644
                      {
  						foreach my $ref_file_tmp (keys %{$input_files_blast{$length_tmp}{$read_file_tmp}})
  						{
-@@ -6404,6 +6453,7 @@ BLAST1_PB:      foreach my $length_tmp (sort {$a <=> $b} keys %input_files_blast
+@@ -6404,6 +6459,7 @@ BLAST1_PB:      foreach my $length_tmp (sort {$a <=> $b} keys %input_files_blast
  							{	
  								my $double_match_tmp = $input_files_blast{$length_tmp}{$read_file_tmp}{$ref_file_tmp}{$length_final_tmp};              
  								my $input_BLAST  =  $TMP_directory."blast_tmp_".$id."_".$y."_".$double_match_tmp."_".$id_tmp3.".txt";
@@ -255,7 +262,7 @@ index cc8f811..3ec38c8 100644
  
  								if (-s $input_BLAST)
  								{
-@@ -15443,8 +15493,9 @@ SKIP_TO_CONFIRMED_NP:
+@@ -15443,8 +15499,9 @@ SKIP_TO_CONFIRMED_NP:
                  #my $time1b_tmp = $time1b - $time_START;
                  #print {$filehandle{$seed_id2}} $time1b_tmp." TIME1b\n";
  				
@@ -266,7 +273,7 @@ index cc8f811..3ec38c8 100644
                      if (-s $blast_db_results_tmp)
                      {
  						my $file_complete = "";
-@@ -16236,11 +16287,11 @@ DOUBLE_MATCH1:
+@@ -16236,11 +16293,11 @@ DOUBLE_MATCH1:
  					delete $output_files_DB2{$blast_db_results_tmp};
                  }
  BLAST_RUN_NP:	
@@ -280,7 +287,7 @@ index cc8f811..3ec38c8 100644
                      {
  						foreach my $ref_file_tmp (keys %{$input_files_blast{$length_tmp}{$read_file_tmp}})
  						{
-@@ -16248,6 +16299,7 @@ BLAST1_NP:      foreach my $length_tmp (sort {$a <=> $b} keys %input_files_blast
+@@ -16248,6 +16305,7 @@ BLAST1_NP:      foreach my $length_tmp (sort {$a <=> $b} keys %input_files_blast
  							{	
  								my $double_match_tmp = $input_files_blast{$length_tmp}{$read_file_tmp}{$ref_file_tmp}{$length_final_tmp};              
  								my $input_BLAST  =  $TMP_directory."blast_tmp_".$id."_".$y."_".$double_match_tmp."_".$id_tmp3.".txt";
@@ -288,7 +295,7 @@ index cc8f811..3ec38c8 100644
  
  								if (-s $input_BLAST)
  								{
-@@ -36339,6 +36391,7 @@ NEXT_CONTIG: foreach my $subject_id (sort keys %files)
+@@ -36339,6 +36397,7 @@ NEXT_CONTIG: foreach my $subject_id (sort keys %files)
      }
      my $file_complete = "";
      my $file_tmp = $files{$subject_id};
@@ -297,7 +304,7 @@ index cc8f811..3ec38c8 100644
      {
          my $contig_seq = $contigs{$subject_id};
 diff --git a/README.md b/README.md
-index b332597..fda3ad0 100644
+index b332597..ea9e28e 100644
 --- a/README.md
 +++ b/README.md
 @@ -88,6 +88,7 @@ Save assembled reads  =
@@ -313,12 +320,12 @@ index b332597..fda3ad0 100644
                          originates from the same sample and there are no possible mismatches (yes/no)
  Threads               = It is strongly adviced to use multiple cores for the assembly, give here the available cores
 +Random seed           = A whole number (default: 1). Runs with the same reads, settings and random seed give the same assembly (with the same versions
-+                        of Perl, BLAST+ and kalign). Another number gives a replicate, which can differ
++                        of Perl, BLAST+ and kalign). Another number gives a replicate, which can start from another read
  Output path           = /path/to/output_folder/
  
  Nanopore reads:
 diff --git a/config_nanoplasty.txt b/config_nanoplasty.txt
-index 3e65174..a2f6163 100644
+index 3e65174..89ba0e9 100644
 --- a/config_nanoplasty.txt
 +++ b/config_nanoplasty.txt
 @@ -6,6 +6,7 @@ Save assembled reads  =
@@ -334,7 +341,7 @@ index 3e65174..a2f6163 100644
                          originates from the same sample and there are no possible mismatches (yes/no)
  Threads               = It is strongly adviced to use multiple cores for the assembly, give here the available cores
 +Random seed           = A whole number (default: 1). Runs with the same reads, settings and random seed give the same assembly (with the same versions
-+                        of Perl, BLAST+ and kalign). Another number gives a replicate, which can differ
++                        of Perl, BLAST+ and kalign). Another number gives a replicate, which can start from another read
  Output path           = /path/to/output_folder/
  
  Nanopore reads:
