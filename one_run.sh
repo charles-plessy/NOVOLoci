@@ -4,7 +4,7 @@
 # CONFIG: configuration file, in which @RUN@ stands for the folder of the run, /bench/NAME ($DISK/NAME).
 # LABELS: first columns of the line that is added to OUT/runs.tsv.
 # SECONDS: the run is stopped so long after the start of the assembly, which is when the first extended log appears (the databases are ready then).
-# OUT gets NAME.steps.tsv.gz (times of each step), NAME.logs.tar.gz, NAME.fasta (contigs), NAME.stdout.txt and NAME.stderr.txt.
+# OUT gets NAME.steps.tsv.gz (times of each step), NAME.logs (copies of the logs, made by steps.pl), NAME.fasta (contigs), NAME.stdout.txt and NAME.stderr.txt.
 set -uo pipefail
 umask 002
 NAME=$1 PROGRAM=$2 CONFIG=$3 OUT=$4 LABELS=$5 LIMIT=${6:-}
@@ -48,6 +48,5 @@ printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$LABELS" "$status" "$stop
   "$(awk -v a="$start" -v b="$end" 'BEGIN {printf "%.1f", b - a}')" \
   "$(awk -v a="$start" -v b="${assembly:-0}" 'BEGIN {if (b) printf "%.1f", b - a; else print "NA"}')" \
   "$means" "$number" "$lengths" "$sequences" "$file" "$plain" >> "$OUT/runs.tsv"
-find . \( -name 'log*.txt' -o -name config.txt \) -not -path './BLAST_DB*' -not -path './tmp_seq*' -print0 | tar --null -T - -czf "$OUT/$NAME.logs.tar.gz"
 cp stdout.txt "$OUT/$NAME.stdout.txt"; head -c 1000000 stderr.txt > "$OUT/$NAME.stderr.txt"
 cd / && if [ "$stopped" = no ]; then rm -rf "$RUN"; fi  # after the long runs, the job deletes the whole disk image

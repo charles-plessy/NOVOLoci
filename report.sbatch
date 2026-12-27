@@ -29,11 +29,7 @@ for folder in "$RESULTS"/runs/*/; do
 done
 {
   in_image perl "$RESULTS/code/summary.pl" "$RESULTS/runs"
-  patched=()
-  for logs in "$RESULTS"/runs/genome_patched_*/*.logs.tar.gz; do
-    [ -s "$logs" ] || continue
-    folder=$WORK/logs_${#patched[@]}; mkdir "$folder"; tar xzf "$logs" -C "$folder"; patched+=("$folder")
-  done
+  mapfile -t patched < <(find "$RESULTS"/runs/genome_patched_*/ -maxdepth 1 -name '*.logs' 2> /dev/null | sort)
   if [ ${#patched[@]} -ge 2 ]; then
     echo; echo "Two runs of the patched version on the whole genome, with the same random seed: comparison of their logs"
     in_image perl "$RESULTS/code/compare_logs.pl" "${patched[0]}" "${patched[1]}"
