@@ -1,11 +1,18 @@
 #!/usr/bin/env perl
 # compare_logs.pl RUN_A RUN_B: how far two runs that were stopped did the same. The logs of each contig are compared line by line, without times and
-# paths (plain_logs.pl), up to the end of the shorter one, less its last line, which may be cut.
+# paths (plain_logs.pl), up to the end of the shorter one, less its last line, which may be cut. If the two folders hold no logs, the copies that
+# steps.pl made of the first two patched runs on the whole genome are compared (../runs/genome_patched_*/*.logs).
 use strict;
 use warnings;
 use File::Basename;
 die "Usage: compare_logs.pl RUN_A RUN_B\n" unless (@ARGV == 2);
 my $here = dirname(__FILE__);
+if (!grep { glob("$_/log_extended_* $_/logs/log_extended_*") } @ARGV)
+{
+    my @copies = sort(glob(dirname($here)."/runs/genome_patched_*/*.logs"));
+    @ARGV = @copies[0, 1] if (@copies >= 2);
+}
+print "$ARGV[0]\n$ARGV[1]\n";
 my %logs;
 foreach my $i (0, 1) { foreach my $f (glob("$ARGV[$i]/log_extended_* $ARGV[$i]/logs/log_extended_*")) { $logs{substr($f, length($ARGV[$i]) + 1)}[$i] = 1; } }
 print join("\t", qw(log lines_1 lines_2 steps_compared result)), "\n";
